@@ -256,7 +256,7 @@ interface AppCtx {
   startReadyPomodoroPhase: () => void;
   dismissPomodoroReady: () => void;
 
-  /* Cloud sync (optional, requires a signed-in Supabase account) */
+  /* Cloud sync (optional, requires a signed-in MyTimer Account) */
   syncAvailable: boolean;
   syncStatus: SyncStatusState;
   syncNow: () => Promise<boolean>;

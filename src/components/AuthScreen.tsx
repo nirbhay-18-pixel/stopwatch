@@ -1,7 +1,8 @@
 /* ---------------------------------------------------------------------------
-   AuthPanel — optional sign in / register / password recovery card.
-   Rendered inside Settings → Cloud Sync. The app itself never blocks on auth:
-   everything works offline against local data until the user signs in.
+   AuthPanel — optional MyTimer Account sign in / register / password recovery
+   card. Rendered inside the MyTimer Account dialog and Settings → Cloud Sync.
+   The app itself never blocks on auth: everything works offline against local
+   data until the user signs in.
    --------------------------------------------------------------------------- */
 import { useEffect, useState } from "react";
 import { MIN_PASSWORD_LENGTH, useAuth } from "../state/AuthContext";
@@ -165,10 +166,10 @@ export function AuthPanel() {
           <I n="database" className="h-[18px] w-[18px]" />
         </span>
         <div>
-          <p className="font-semibold text-[14px] leading-tight">Cloud backup &amp; sync</p>
+          <p className="font-semibold text-[14px] leading-tight">MyTimer Account</p>
           <p className="text-[12.5px] text-mut mt-0.5 leading-snug">
-            Optional. Your data stays on this device until you sign in. Sign in to back it up privately and sync it
-            across devices.
+            Optional Cloud Sync. Your data stays on this device until you sign in — sign in to back it up to Cloud
+            Storage privately and sync it across devices.
           </p>
         </div>
       </div>
@@ -318,9 +319,9 @@ export function AuthPanel() {
       <p className="text-[11.5px] text-mut leading-relaxed flex items-start gap-2">
         <I n="lock" className="h-3.5 w-3.5 shrink-0 mt-0.5" />
         <span>
-          Traffic is encrypted with HTTPS and every account&rsquo;s cloud data is isolated by Row Level Security. Your
-          password is handled by Supabase Auth and never stored by MyTimer. This is not end-to-end encryption — an
-          export of your JSON backup is always available in Settings.
+          Traffic is encrypted with HTTPS and every account&rsquo;s cloud data is private to that account. Your
+          password is handled by Secure Authentication and never stored by MyTimer. This is not end-to-end
+          encryption — an export of your JSON backup is always available in Settings.
         </span>
       </p>
     </div>

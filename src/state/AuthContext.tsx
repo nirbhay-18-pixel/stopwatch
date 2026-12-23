@@ -1,9 +1,9 @@
 /* ---------------------------------------------------------------------------
-   Auth context — optional Supabase authentication.
+   Auth context — optional MyTimer Account authentication (Supabase backend).
 
-   The app is local-first: when Supabase is not configured (or nobody is signed
-   in) everything works offline against the guest database. Signing in unlocks
-   private cloud backup/sync for that account.
+   The app is local-first: when no cloud connection is configured (or nobody
+   is signed in) everything works offline against the guest database. Signing
+   in unlocks private Cloud Sync for that account.
    --------------------------------------------------------------------------- */
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { getSupabase, isSupabaseConfigured, type DbProfile } from "../lib/supabase";
@@ -50,7 +50,11 @@ function friendlyAuthError(message: string): string {
   if (lower.includes("password should be") || lower.includes("password is too short")) {
     return `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`;
   }
-  return message;
+  if (lower.includes("invalid api key") || lower.includes("no api key") || lower.includes("supabase")) {
+    return "Cloud Service Error — please try again in a moment.";
+  }
+  /* Never surface provider-internal wording to the user. */
+  return message.replace(/supabase/gi, "cloud") || "Cloud Service Error — please try again.";
 }
 
 function validateCredentials(email: string, password: string): string | null {

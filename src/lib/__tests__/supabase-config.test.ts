@@ -50,4 +50,19 @@ describe("validateSupabaseConfig (in-app quick connect)", () => {
     expect(validateSupabaseConfig("https://abc123.supabase.co", "").ok).toBe(false);
     expect(validateSupabaseConfig("https://abc123.supabase.co", "short").ok).toBe(false);
   });
+
+  it("returns provider-neutral error messages for the UI", () => {
+    const failures = [
+      validateSupabaseConfig("not a url", ANON_JWT),
+      validateSupabaseConfig("https://your-project.supabase.co", ANON_JWT),
+      validateSupabaseConfig("https://abc123.supabase.co", ""),
+      validateSupabaseConfig("https://abc123.supabase.co", "sb_secret_abcdefghijklmnopqrstuvwxyz"),
+      validateSupabaseConfig("https://abc123.supabase.co", SERVICE_JWT),
+      validateSupabaseConfig("https://abc123.supabase.co", "short"),
+    ];
+    for (const res of failures) {
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error).not.toMatch(/supabase/i);
+    }
+  });
 });

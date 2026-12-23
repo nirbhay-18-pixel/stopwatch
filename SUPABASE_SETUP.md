@@ -1,18 +1,24 @@
-# MyTimer — Supabase Cloud Sync Setup & Security Guide
+# MyTimer — Cloud Sync (Supabase) Setup & Security Guide
+
+> **Developer / deployment documentation.** The customer-facing app presents this feature
+> as **MyTimer Account** and **Cloud Sync** and never shows the backend provider's name.
+> Provider details below are for whoever sets up the deployment.
 
 MyTimer is **local-first**. Everything works offline with no account. Cloud backup & sync
-is optional and only turns on when Supabase is configured *and* the user signs in — from
-the **Account** button in the sidebar / mobile header, or **Settings → Cloud Sync**.
+is optional and only turns on when a cloud connection is configured *and* the user signs
+in — from **MyTimer Account** in the sidebar / mobile header, or **Settings → Cloud Sync**.
 
-You can connect Supabase in either of two ways:
+You can connect the backend in either of two ways:
 
-- **In-app quick connect** (no rebuild): click **Sign in** in the sidebar, paste the
-  Project URL + anon public key, press **Connect & enable login**. The connection is
-  stored in that browser's `localStorage` (`tempo.supabase.config.v1`); the key is
-  validated (URL shape, rejects `service_role` / `sb_secret_` keys). Use **Disconnect
-  this Supabase project from this browser** on the sign-in form to remove it.
 - **Environment variables** (recommended for Vercel): set `VITE_SUPABASE_URL` and
   `VITE_SUPABASE_ANON_KEY`; env vars take precedence over any in-app connection.
+- **In-app "Connect Cloud Account"** (no rebuild): click **MyTimer Account** in the
+  sidebar, fill in **Cloud Connection URL** (Project URL) and **Cloud Connection Key**
+  (anon public key), and press **Connect Cloud Account**. The connection is stored in that
+  browser's `localStorage` (`tempo.supabase.config.v1`); the key is validated (URL shape,
+  rejects `service_role` / `sb_secret_` keys). Use **Disconnect this cloud connection
+  from this browser** on the sign-in form to remove it. The provider-specific
+  instructions live behind the **Setting up Cloud Sync for a deployment?** disclosure.
 
 ## 1. What you need
 
@@ -151,9 +157,9 @@ from the sign-in form ("Forgot password?"); the reset link opens the app and sho
 
 | Message / symptom | Likely cause / fix |
 | --- | --- |
-| Cloud Sync / Account dialog shows the quick-connect form ("Sign in & save your progress to the cloud") | No `VITE_SUPABASE_*` env vars — either paste URL + anon key there (no rebuild) or set `.env.local` / Vercel env vars (restart dev server / redeploy) |
-| "That is a secret / service_role key" | You pasted a secret key — use the **anon public** (publishable) key from Project Settings → API |
-| "Cloud database isn't set up yet — run the SQL migrations" | Migration 003 not applied (missing `cloud_snapshots`) |
+| MyTimer Account dialog shows **Connect Cloud Account** | No `VITE_SUPABASE_*` env vars — either paste the Cloud Connection URL + publishable key there (no rebuild) or set `.env.local` / Vercel env vars (restart dev server / redeploy) |
+| "That looks like a secret key…" | You pasted a secret key — use the **anon public** (publishable) key from Project Settings → API |
+| "Cloud Storage isn't set up yet — apply the database migrations from the setup guide" | Migration 003 not applied (missing `cloud_snapshots`) |
 | "Cloud rejected the request (permission denied)" | RLS/grants issue — re-run 003, make sure you are signed in |
 | "Couldn't reach the cloud" | Offline or blocked network; local data is safe, sync retries when online |
 | "Your session expired — please sign in again" | Sign out and sign in again |
@@ -164,11 +170,11 @@ from the sign-in form ("Forgot password?"); the reset link opens the app and sho
 ## 9. Manual verification checklist (after configuring)
 
 1. With no env vars and no in-app connection: app loads straight into the main UI; the
-   sidebar **Sign in** button and Settings → Cloud Sync show the quick-connect form; no
-   network requests to Supabase.
+   sidebar **MyTimer Account** chip and Settings → Cloud Sync show the **Connect Cloud
+   Account** form ("Not Connected"); no network requests to the backend.
 2. After connecting (or with env vars set), signed out: app still loads straight into the
-   main UI (no login gate); the Account dialog / Settings → Cloud Sync shows the sign-in
-   form.
+   main UI (no login gate); the MyTimer Account dialog / Settings → Cloud Sync shows the
+   sign-in form.
 3. Register → confirm email (if enabled) → sign in. Cloud snapshot is created.
 4. Create a session/task/plant on device A; wait ~2 s; open device B and sign in with the
    same account → data appears.

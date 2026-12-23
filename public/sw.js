@@ -1,6 +1,6 @@
 /* MyTimer service worker — offline shell caching.
    Only same-origin static app files are cached. Cross-origin requests
-   (Supabase auth/REST, Google Fonts) are never intercepted or stored, so
+   (cloud auth/REST, Google Fonts) are never intercepted or stored, so
    account data and tokens cannot leak into the shared HTTP cache. */
 const CACHE = "tempo-cache-v2";
 const CORE = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg"];

@@ -1,5 +1,5 @@
 /* ---------------------------------------------------------------------------
-   Cloud sync — one private, per-user JSONB snapshot in Supabase.
+   Cloud sync — one private, per-user JSONB snapshot in Cloud Storage.
 
    Security model
    ---------------------------------------------------------------------------
@@ -370,7 +370,7 @@ export function mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot, now = 
 }
 
 /* ---------------------------------------------------------------------------
-   Supabase transport
+   Cloud transport
    --------------------------------------------------------------------------- */
 
 export interface CloudSyncResult {
@@ -385,7 +385,7 @@ function friendlyError(message: string, code?: string): string {
   const msg = message || "";
   const lower = msg.toLowerCase();
   if (code === "42P01" || lower.includes("does not exist") || lower.includes("could not find the table")) {
-    return "Cloud database isn't set up yet — run the SQL migrations in Supabase.";
+    return "Cloud Storage isn't set up yet — apply the database migrations from the setup guide.";
   }
   if (code === "42501" || lower.includes("row-level security") || lower.includes("permission denied")) {
     return "Cloud rejected the request (permission denied).";
@@ -399,7 +399,8 @@ function friendlyError(message: string, code?: string): string {
   if (lower.includes("cloud_snapshots_size_check")) {
     return "Your backup is too large to sync.";
   }
-  return msg || "Sync failed.";
+  /* Never surface provider-internal wording to the user. */
+  return (msg || "Sync failed.").replace(/supabase/gi, "cloud");
 }
 
 /**

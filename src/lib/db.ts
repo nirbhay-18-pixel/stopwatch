@@ -14,7 +14,7 @@
    ---------------------------------------------------------------------------
    The signed-out ("guest") workspace keeps using the original database name
    `tempo-tracker`, so existing local data is never lost. Every signed-in
-   Supabase account gets its own database (`tempo-tracker-u-<user id>`); the
+   signed-in cloud account gets its own database (`tempo-tracker-u-<user id>`); the
    app switches scope before loading state, so one account can never see or
    upload another account's local data.
 

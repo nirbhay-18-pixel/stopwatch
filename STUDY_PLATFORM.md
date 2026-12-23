@@ -144,13 +144,18 @@ the missing stores:
 - **Duplicate rewards**: one credit per complete day key; `growthEvents` is keyed by
   day; `creditsApplied` is monotonic.
 
-### Supabase (optional cloud sync)
+### Cloud Sync (optional; Supabase backend)
 - Sync is implemented in `src/lib/sync.ts` and covers **sessions, tasks, custom
   categories, garden (plants, credits, growth events, settings), Pomodoro logs,
   goal/Pomodoro configs and the best streak record**, with tombstones and a `resetAt`
   epoch for deletes and authoritative resets. See `SUPABASE_SETUP.md`.
-- It is active only when Supabase env vars are configured **and** the user signs in from
-  Settings → Cloud Sync. Without them the app runs fully local and never blocks on auth.
+- It is active only when a cloud connection is configured (Supabase env vars or the
+  in-app **MyTimer Account → Connect Cloud Account** form) **and** the user signs in from
+  **MyTimer Account** (sidebar / mobile header) or **Settings → Cloud Sync**. Without a
+  connection the app runs fully local and never blocks on auth.
+- The user interface uses MyTimer terminology only (**MyTimer Account**, **Cloud Sync**,
+  **Cloud Storage**, **Connected / Not Connected**, **Syncing**, **Sync Failed**); the
+  provider name is confined to developer docs, SQL, env vars and internal identifiers.
 - Storage is one private JSONB row per user in `public.cloud_snapshots` (RLS
   `auth.uid() = user_id`, optimistic `revision` concurrency, size limit).
 - Migrations: `001_initial_schema.sql` → `002_study_platform.sql` →
@@ -185,8 +190,8 @@ the missing stores:
 
 ## 4. Known limitations
 
-- Cloud sync requires a Supabase project with migrations 001–003 applied and env vars
-  configured (see `SUPABASE_SETUP.md`); without them data is local-only.
+- Cloud Sync requires a Supabase backend with migrations 001–003 applied and a cloud
+  connection configured (see `SUPABASE_SETUP.md`); without one, data is local-only.
 - A cancelled Pomodoro phase is not logged and does not save a session; only
   completed focus phases count.
 - Backup restore (`parseBackup`) preserves `startedAt`, `endedAt`, `duration`, but the
@@ -276,12 +281,13 @@ Test suites:
 - [ ] Deploy the static `dist/` output to Vercel (`vercel.json` adds security headers,
       asset caching and SPA rewrite). Other static hosts work too.
 - [ ] No environment variables are required for local-only mode. Set
-      `VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY` locally and in Vercel only if you
-      want optional cloud sync.
-- [ ] If enabling Supabase sync: apply `001_initial_schema.sql`,
+      `VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY` locally (in git-ignored `.env.local`)
+      and in Vercel only if you want optional Cloud Sync.
+- [ ] If enabling Cloud Sync: apply `001_initial_schema.sql`,
       `002_study_platform.sql` and `003_security_hardening.sql` in the Supabase SQL
-      Editor, and add the app URL to Authentication → URL Configuration.
-      Do not commit secrets or service-role keys.
+      Editor (or `supabase/setup.sql` once on a fresh project), and add the app URL to
+      Authentication → URL Configuration. Never commit `.env*` files or service-role keys;
+      only the publishable anon key belongs in the client.
 - [ ] Remind users to export a JSON backup before upgrading/deploying major changes.
 - [ ] This workspace is not a git repository; all changes are currently uncommitted.
       Review changed files before committing/pushing.

@@ -1,8 +1,9 @@
 /* ---------------------------------------------------------------------------
-   Supabase client — reads credentials from Vite environment variables, or
-   from a runtime configuration saved in this browser (Settings → Cloud Sync
-   → Quick connect), so a user can connect a project without rebuilding.
-   Never expose the service_role key in the frontend.
+   Cloud backend client (Supabase) — reads credentials from Vite environment
+   variables, or from a runtime configuration saved in this browser
+   (MyTimer Account → Cloud Connection), so a user can connect a cloud
+   project without rebuilding. Never expose the service_role key in the
+   frontend.
 --------------------------------------------------------------------------- */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
@@ -57,28 +58,28 @@ export type SupabaseConfigResult =
   | { ok: true; config: SupabaseConfig }
   | { ok: false; error: string };
 
-/** Validate a project URL + anon public key before using or storing it. */
+/** Validate a cloud connection URL + publishable key before using or storing it. */
 export function validateSupabaseConfig(url: string, key: string): SupabaseConfigResult {
   const normalized = normalizeProjectUrl(url);
   if (!normalized) {
-    return { ok: false, error: "Enter your Supabase project URL, e.g. https://your-project.supabase.co" };
+    return { ok: false, error: "Enter your Cloud Connection URL, e.g. https://cloud.example.com" };
   }
   if (new URL(normalized).hostname.includes("your-project")) {
     return {
       ok: false,
-      error: "That's the placeholder URL — copy your real Project URL from Supabase → Project Settings → API.",
+      error: "That's a placeholder address — enter your real Cloud Connection URL.",
     };
   }
   const k = key.trim();
-  if (!k) return { ok: false, error: "Paste your anon public key from Supabase → Project Settings → API." };
+  if (!k) return { ok: false, error: "Paste your publishable cloud key to connect." };
   if (k.startsWith("sb_secret_") || jwtRole(k) === "service_role") {
     return {
       ok: false,
-      error: "That is a secret / service_role key. Use the anon public (publishable) key instead — never put a secret key in the browser.",
+      error: "That looks like a secret key. Use the publishable (public) key instead — never put a secret key in the browser.",
     };
   }
   if (k.length < 20) {
-    return { ok: false, error: "That key looks too short — copy the full anon public key from Supabase → Project Settings → API." };
+    return { ok: false, error: "That key looks too short — paste the full publishable cloud key." };
   }
   return { ok: true, config: { url: normalized, key: k } };
 }
@@ -98,8 +99,8 @@ function readRuntimeConfig(): SupabaseConfig | null {
 }
 
 /**
- * Save a Supabase project connection in this browser (localStorage).
- * The anon public key is safe to store client-side; RLS protects all data.
+ * Save a cloud connection in this browser (localStorage).
+ * The publishable key is safe to store client-side; RLS protects all data.
  * Callers should reload the page afterwards so the auth client re-initialises.
  */
 export function saveRuntimeSupabaseConfig(url: string, key: string): SupabaseConfigResult {
@@ -123,7 +124,7 @@ export function clearRuntimeSupabaseConfig(): void {
   client = null;
 }
 
-/** Where the active Supabase connection comes from. */
+/** Where the active cloud connection comes from (env vars or in-app config). */
 export function supabaseConfigSource(): "env" | "runtime" | null {
   if (looksConfigured(SUPABASE_URL, SUPABASE_ANON_KEY)) return "env";
   if (readRuntimeConfig()) return "runtime";

@@ -1,14 +1,18 @@
 /* ---------------------------------------------------------------------------
-   CloudAccount — one reusable panel for signing in and saving progress to
-   Supabase. It is rendered:
-     • in the global "Account" dialog (sidebar / mobile header / dashboard),
+   CloudAccount — one reusable panel for MyTimer Account sign-in and Cloud Sync.
+   It is rendered:
+     • in the global "MyTimer Account" dialog (sidebar / mobile header),
      • in Settings → Cloud Sync.
 
    Three states:
-     1. Supabase not connected yet → quick-connect form (URL + anon key).
+     1. No cloud connection yet     → "Connect Cloud Account" form.
      2. Connected, signed out       → sign in / create account / forgot password.
      3. Signed in                   → sync status, Sync now, move local data,
                                       sign out.
+
+   Customer-facing copy uses MyTimer terminology only ("MyTimer Account",
+   "Cloud Sync", "Cloud Storage", "Connected", "Syncing", "Sync Failed");
+   backend provider details live in the developer docs, not in the UI.
    --------------------------------------------------------------------------- */
 import { useState } from "react";
 import { useApp } from "../state/AppContext";
@@ -46,13 +50,13 @@ function AccountRow({
   );
 }
 
-/* ------------------------- quick connect (no env) ------------------------- */
+/* --------------------------- connect cloud account ------------------------ */
 
 function ConnectForm() {
   const [url, setUrl] = useState("");
   const [key, setKey] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [showEnv, setShowEnv] = useState(false);
+  const [showSetup, setShowSetup] = useState(false);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,7 +66,7 @@ function ConnectForm() {
       setError(res.error);
       return;
     }
-    /* Reload so the auth client + providers start with the new project. */
+    /* Reload so the auth client + providers start with the new cloud connection. */
     window.location.reload();
   };
 
@@ -72,52 +76,28 @@ function ConnectForm() {
         <span className="h-10 w-10 rounded-lg bg-pine/12 text-pine grid place-items-center shrink-0">
           <I n="database" className="h-[18px] w-[18px]" />
         </span>
-        <div>
-          <p className="font-semibold text-[14px] leading-tight">Sign in &amp; save your progress to the cloud</p>
-          <p className="text-[12.5px] text-mut mt-0.5 leading-snug">
-            MyTimer works fully offline. Connect a free Supabase project once to create an account and keep your
-            sessions, tasks and garden backed up across devices.
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <p className="font-semibold text-[14px] leading-tight">Connect Cloud Account</p>
+            <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-[0.12em] px-2 py-0.5 rounded text-mut bg-raise">
+              <span className="h-1.5 w-1.5 rounded-full bg-mut" />
+              Not Connected
+            </span>
+          </div>
+          <p className="text-[12.5px] text-mut mt-1 leading-snug">
+            MyTimer works fully offline. Connect your MyTimer Account to back up your sessions, tasks and garden to
+            Cloud Storage and sync them across devices.
           </p>
         </div>
       </div>
 
-      <ol className="space-y-2 text-[12.5px] leading-snug text-mut list-decimal pl-5">
-        <li>
-          Create a free project at{" "}
-          <a
-            href="https://supabase.com/dashboard"
-            target="_blank"
-            rel="noreferrer"
-            className="font-semibold text-pine hover:underline"
-          >
-            supabase.com
-          </a>{" "}
-          (or open an existing one).
-        </li>
-        <li>
-          In Supabase open <strong className="text-ink">SQL Editor → New query</strong>, paste the whole contents of{" "}
-          <code className="bg-raise px-1 rounded text-[11.5px]">supabase/setup.sql</code> from the app folder and
-          press <strong className="text-ink">Run</strong>. This creates the tables and security policies.
-        </li>
-        <li>
-          In Supabase open <strong className="text-ink">Authentication → URL Configuration</strong> and add this
-          site&rsquo;s address to <strong className="text-ink">Redirect URLs</strong> (so confirmation and password
-          reset links return here).
-        </li>
-        <li>
-          In Supabase open <strong className="text-ink">Project Settings → API</strong> and copy the{" "}
-          <strong className="text-ink">Project URL</strong> and the <strong className="text-ink">anon public</strong>{" "}
-          key.
-        </li>
-      </ol>
-
       <form onSubmit={submit} className="space-y-3">
-        <Field label="Supabase project URL" htmlFor="connect-url">
+        <Field label="Cloud Connection URL" htmlFor="connect-url">
           <input
             id="connect-url"
             type="url"
             className="input"
-            placeholder="https://your-project.supabase.co"
+            placeholder="https://cloud.example.com"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             autoComplete="off"
@@ -126,14 +106,14 @@ function ConnectForm() {
           />
         </Field>
         <Field
-          label="Anon public key"
+          label="Cloud Connection Key"
           htmlFor="connect-key"
-          hint="The long key labelled “anon public” (or “publishable”). Never paste the service_role / secret key."
+          hint="Use the publishable (public) key from your cloud dashboard — never a secret key."
         >
           <textarea
             id="connect-key"
             className="input font-mono text-[12px] min-h-[68px] resize-y"
-            placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9…"
+            placeholder="Paste your publishable cloud key"
             value={key}
             onChange={(e) => setKey(e.target.value)}
             autoComplete="off"
@@ -151,29 +131,36 @@ function ConnectForm() {
 
         <div className="flex items-center gap-3 flex-wrap">
           <Btn type="submit" variant="primary" icon="lock">
-            Connect &amp; enable login
+            Connect Cloud Account
           </Btn>
           <button
             type="button"
             className="text-[12.5px] font-semibold text-pine hover:underline"
-            onClick={() => setShowEnv((v) => !v)}
+            onClick={() => setShowSetup((v) => !v)}
+            aria-expanded={showSetup}
           >
-            {showEnv ? "Hide environment-variable setup" : "Prefer environment variables?"}
+            {showSetup ? "Hide setup guide" : "Setting up Cloud Sync for a deployment?"}
           </button>
         </div>
       </form>
 
-      {showEnv && (
+      {showSetup && (
         <div className="rounded-xl bg-raise p-3 text-[12px] text-mut leading-relaxed space-y-2">
+          <p className="font-semibold text-ink">Deployment setup guide</p>
           <p>
-            For a hosted deploy (e.g. Vercel), set these two variables instead of using the form above, then redeploy:
+            Cloud Sync runs on a cloud backend that you configure for this deployment. Add its connection URL and
+            publishable key above, or provide them as deployment environment variables so every visitor gets the
+            sign-in option automatically (environment variables take precedence).
           </p>
-          <pre className="bg-surface rounded-lg p-2.5 text-[11px] font-mono overflow-x-auto text-ink">
-{`VITE_SUPABASE_URL=https://your-project.supabase.co
-VITE_SUPABASE_ANON_KEY=your-anon-public-key`}
-          </pre>
           <p>
-            See <code className="bg-surface px-1 rounded">SUPABASE_SETUP.md</code> for the full guide.
+            Before going live, initialise the cloud database (tables, functions and account-level access policies) and
+            allow this site&rsquo;s address in the authentication redirect settings. The developer setup guide in{" "}
+            <code className="bg-surface px-1 rounded">README.md</code> lists the exact SQL files, environment variable
+            names and redirect URLs.
+          </p>
+          <p>
+            Only the publishable (public) key belongs in the browser. Never paste a secret or service key into this
+            form or into a client-side environment variable.
           </p>
         </div>
       )}
@@ -181,8 +168,8 @@ VITE_SUPABASE_ANON_KEY=your-anon-public-key`}
       <p className="text-[11.5px] text-mut leading-relaxed flex items-start gap-2">
         <I n="lock" className="h-3.5 w-3.5 shrink-0 mt-0.5" />
         <span>
-          The connection is saved only in this browser. The anon public key is designed to be public — every row is
-          protected by Row Level Security and only reachable with your signed-in session.
+          The connection is saved only in this browser. The publishable key is designed to be public — your data is
+          protected by account-level access rules and only reachable while you are signed in.
         </span>
       </p>
     </div>
@@ -217,7 +204,7 @@ export function CloudAccountPanel({ onDone }: { onDone?: () => void } = {}) {
               window.location.reload();
             }}
           >
-            Disconnect this Supabase project from this browser
+            Disconnect this cloud connection from this browser
           </button>
         )}
       </div>
@@ -256,19 +243,19 @@ export function CloudAccountPanel({ onDone }: { onDone?: () => void } = {}) {
   return (
     <>
       <div className="divide-y divide-line">
-        <AccountRow icon="database" title="Signed in" desc={user.email || "Unknown email"}>
+        <AccountRow icon="database" title="MyTimer Account" desc={user.email || "Unknown email"}>
           <span
             className={`inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.12em] px-2 py-1 rounded ${
               status.error ? "text-danger bg-danger/10" : "text-pine bg-pine/10"
             }`}
           >
             <span className={`h-1.5 w-1.5 rounded-full ${status.error ? "bg-danger" : "bg-pine"}`} />
-            {status.syncing ? "Saving" : status.error ? "Sync issue" : "Saved to cloud"}
+            {status.syncing ? "Syncing" : status.error ? "Sync Failed" : "Connected"}
           </span>
         </AccountRow>
-        <AccountRow icon="rotate" title="Cloud backup" desc={status.error ? status.error : lastSyncText}>
+        <AccountRow icon="rotate" title="Cloud Storage" desc={status.error ? status.error : lastSyncText}>
           <Btn size="sm" variant="soft" icon="rotate" onClick={() => void app.syncNow()} disabled={status.syncing}>
-            {status.syncing ? "Saving…" : "Sync now"}
+            {status.syncing ? "Syncing…" : "Sync Now"}
           </Btn>
         </AccountRow>
         {guest && (
@@ -300,9 +287,9 @@ export function CloudAccountPanel({ onDone }: { onDone?: () => void } = {}) {
       <p className="mt-3 text-[11.5px] text-mut flex items-start gap-2 leading-relaxed">
         <I n="lock" className="h-3.5 w-3.5 shrink-0 mt-0.5" />
         <span>
-          Progress is saved to your Supabase account automatically a moment after every change and when you come back
-          online. Cloud data is isolated per account by Row Level Security and only reachable with your signed-in
-          session. Local data is stored per account in this browser and removed when you sign out.
+          Progress is saved to your MyTimer Account automatically a moment after every change and when you come back
+          online. Your cloud data is private to your account and only accessible while you are signed in. Local data
+          is stored per account in this browser and removed when you sign out.
         </span>
       </p>
 
@@ -368,10 +355,10 @@ export function CloudAccountPanel({ onDone }: { onDone?: () => void } = {}) {
   );
 }
 
-/** Global Account & sync dialog. */
+/** Global MyTimer Account & Cloud Sync dialog. */
 export function AccountModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   return (
-    <Modal open={open} onClose={onClose} title="Account & cloud sync" wide>
+    <Modal open={open} onClose={onClose} title="MyTimer Account" wide>
       <CloudAccountPanel onDone={onClose} />
     </Modal>
   );

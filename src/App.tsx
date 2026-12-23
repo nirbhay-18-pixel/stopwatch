@@ -120,32 +120,32 @@ function useGoSafe() {
   return goFn;
 }
 
-/* Account / cloud-sync button shown in the sidebar and mobile header. */
+/* MyTimer Account / Cloud Sync button shown in the sidebar. */
 function AccountChip() {
   const { openAccount } = useAccountModal();
   const { user, isConfigured } = useAuth();
   const { syncStatus } = useApp();
   const signedIn = Boolean(user);
 
-  const title = signedIn ? user?.email || "Account" : "Sign in & save progress";
+  const title = signedIn ? user?.email || "MyTimer Account" : "MyTimer Account";
   const sub = signedIn
     ? syncStatus.error
-      ? "Sync issue · tap to fix"
+      ? "Sync Failed · tap to review"
       : syncStatus.syncing
-        ? "Saving to cloud…"
+        ? "Syncing…"
         : syncStatus.lastSyncAt
-          ? "Saved to cloud"
-          : "Waiting to sync…"
+          ? "Connected · Synced"
+          : "Connected"
     : isConfigured
-      ? "Save progress to your Supabase account"
-      : "Set up cloud backup & login";
+      ? "Not Connected · sign in to sync"
+      : "Not Connected · set up Cloud Sync";
 
   return (
     <button
       type="button"
       onClick={openAccount}
       className="w-full card px-3 py-2.5 flex items-center gap-2.5 text-left hover:border-pine/50 transition-colors"
-      aria-label={signedIn ? `Account: ${title}. ${sub}` : `${title}. ${sub}`}
+      aria-label={signedIn ? `MyTimer Account: ${title}. ${sub}` : `${title}. ${sub}`}
     >
       <span
         className={`relative h-8 w-8 rounded-lg grid place-items-center shrink-0 ${
@@ -162,7 +162,7 @@ function AccountChip() {
         )}
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block text-[12.5px] font-bold truncate">{signedIn ? title : "Sign in"}</span>
+        <span className="block text-[12.5px] font-bold truncate">{title}</span>
         <span className="block text-[10.5px] text-mut truncate">{sub}</span>
       </span>
     </button>
@@ -343,8 +343,8 @@ function Shell() {
                 user ? "border-pine/40 text-pine" : "border-line"
               }`}
               onClick={() => setAccountOpen(true)}
-              aria-label={user ? "Account and cloud sync" : "Sign in and cloud sync"}
-              title={user ? "Account & cloud sync" : "Sign in & sync"}
+              aria-label={user ? "MyTimer Account and Cloud Sync" : "MyTimer Account — sign in to sync"}
+              title={user ? "MyTimer Account" : "MyTimer Account — sign in"}
             >
               <I n="database" className="h-[18px] w-[18px]" />
               {user && <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-pine" />}
