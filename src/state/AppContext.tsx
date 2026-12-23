@@ -1,9 +1,17 @@
 /* ---------------------------------------------------------------------------
-   Global state + timer engine.
+   Global state + timer engine + study platform domains.
+
    Elapsed time is ALWAYS derived from wall-clock timestamps (Date.now()),
    so refreshes, tab throttling and sleep can never corrupt the duration.
    The active timer is persisted to IndexedDB on every state transition.
---------------------------------------------------------------------------- */
+
+   Domains
+   ---------------------------------------------------------------------------
+   * Goal engine: pure calculation in lib/goals.ts (single source of truth).
+   * Tasks: append-only activity, session focus deduplicated by session id.
+   * Garden: credits are applied idempotently; progress never decreases.
+   * Pomodoro: focus phases become normal study sessions; breaks never do.
+   --------------------------------------------------------------------------- */
 import {
   createContext,
   useCallback,
@@ -30,6 +38,7 @@ import {
   type Category,
   type Lap,
   type Mode,
+  type PomodoroPhaseMeta,
   type Segment,
   type Session,
   type Settings,
@@ -40,11 +49,88 @@ import {
   dbClear,
   dbDelete,
   dbDeleteMeta,
+  dbGet,
   dbGetMeta,
   dbPut,
   dbPutAll,
   dbSetMeta,
+  adoptGuestData,
+  readGuestSummary,
+  type GuestSummary,
 } from "../lib/db";
+import { isSupabaseConfigured } from "../lib/supabase";
+import {
+  cancelCompletion,
+  chimeKindForTimer,
+  completeChime,
+  scheduleCompletion,
+  unlockAudio,
+} from "../lib/sound";
+import {
+  emptyTombstones,
+  mergeSnapshots,
+  normalizeTombstones,
+  syncWithCloud,
+  type SyncSnapshot,
+  type SyncTombstones,
+} from "../lib/sync";
+import {
+  DEFAULT_GOAL_CONFIG,
+  buildGoalTimeline,
+  normalizeGoalConfig,
+  type GoalConfig,
+  type GoalTimeline,
+} from "../lib/goals";
+import {
+  DEFAULT_POMODORO_CONFIG,
+  nextPomodoroPhase,
+  normalizePomodoroConfig,
+  phaseDuration,
+  phaseLabel,
+  pomodoroStatsForDay,
+  type PomodoroConfig,
+  type PomodoroLog,
+  type PomodoroPhase,
+  type PomodoroStats,
+} from "../lib/pomodoro";
+import {
+  activity,
+  addSubtaskState,
+  appendActivity,
+  completeTaskState,
+  createTask as makeTask,
+  deleteSubtaskState,
+  moveSubtaskState,
+  pauseTaskState,
+  reopenTaskState,
+  resumeTaskState,
+  sanitizeTask,
+  startTaskState,
+  syncTaskFocus,
+  toggleSubtaskState,
+  updateSubtaskState,
+  type Subtask,
+  type Task,
+  type TaskActivity,
+  type TaskInput,
+} from "../lib/tasks";
+import {
+  defaultGarden,
+  getSpecies,
+  goalLockInfo,
+  mergeGarden,
+  movePlant as movePlantState,
+  plantSpecies as plantSpeciesState,
+  reconcileGarden,
+  removePlant as removePlantState,
+  sanitizeGarden,
+  updateGardenSettings as updateGardenSettingsState,
+  type GardenSettings,
+  type GardenState,
+  type GoalLockInfo,
+  type GrowthEvent,
+  type Plant,
+} from "../lib/garden";
 
 export interface Toast {
   id: number;
@@ -59,12 +145,47 @@ export interface StartForm {
   task: string;
   timerType: TimerType;
   countdownMs: number;
+  taskId?: string;
 }
 
 export interface ImportSummary {
   added: number;
   skipped: number;
   catsAdded: number;
+  tasksAdded?: number;
+  plantsAdded?: number;
+}
+
+export type TaskPatch = Partial<
+  Pick<
+    Task,
+    | "title"
+    | "description"
+    | "subject"
+    | "chapter"
+    | "topic"
+    | "scheduledAt"
+    | "deadlineAt"
+    | "estimatedMs"
+    | "priority"
+    | "reminderAt"
+    | "tags"
+    | "notes"
+  >
+>;
+
+export type TaskStatusAction = "start" | "pause" | "resume" | "complete" | "reopen";
+
+export interface PomodoroReady {
+  phase: PomodoroPhase;
+  cycle: number;
+  durationMs: number;
+  taskId?: string;
+}
+
+export interface StreakRecord {
+  longest: number;
+  achievedAt: number;
 }
 
 interface AppCtx {
@@ -81,11 +202,9 @@ interface AppCtx {
   toast: (kind: Toast["kind"], msg: string) => void;
   dismissToast: (id: number) => void;
   startTimer: (form: StartForm) => boolean;
-  /** Continue an existing session from history — resumes from its accumulated active time. */
   continueSession: (session: Session) => boolean;
   pauseTimer: () => void;
   resumeTimer: () => void;
-  /** Records a lap from wall-clock timestamps and persists immediately. */
   recordLap: () => void;
   stopAndSave: () => Promise<Session | null>;
   cancelTimer: () => void;
@@ -95,6 +214,61 @@ interface AppCtx {
   deleteCategory: (id: string) => Promise<void>;
   importData: (payload: BackupPayload, strategy: "merge" | "replace") => Promise<ImportSummary>;
   clearAll: () => Promise<void>;
+
+  /* Goal engine */
+  goalConfig: GoalConfig;
+  goalTimeline: GoalTimeline;
+  updateGoalConfig: (patch: Partial<GoalConfig>) => void;
+  streakRecord: StreakRecord | null;
+
+  /* Tasks */
+  tasks: Task[];
+  createTask: (input: TaskInput) => Promise<Task>;
+  updateTask: (id: string, patch: TaskPatch) => Promise<void>;
+  deleteTask: (id: string) => Promise<void>;
+  setTaskStatus: (id: string, action: TaskStatusAction) => Promise<void>;
+  toggleSubtask: (taskId: string, subtaskId: string) => Promise<void>;
+  addSubtask: (taskId: string, title: string) => Promise<void>;
+  editSubtask: (taskId: string, subtaskId: string, patch: Partial<Pick<Subtask, "title" | "notes">>) => Promise<void>;
+  deleteSubtask: (taskId: string, subtaskId: string) => Promise<void>;
+  moveSubtask: (taskId: string, subtaskId: string, direction: -1 | 1) => Promise<void>;
+  startTask: (taskId: string) => boolean;
+
+  /* Garden */
+  garden: GardenState;
+  growthEvents: GrowthEvent[];
+  growthBlocked: boolean;
+  earnedCredits: number;
+  /** Commitment lock: goal settings cannot change until locking plants mature. */
+  goalLock: GoalLockInfo;
+  plant: (speciesId: string, x: number, z: number, lockGoal?: boolean) => { ok: boolean; reason?: string; plant?: Plant };
+  removePlant: (plantId: string) => Promise<void>;
+  movePlant: (plantId: string, x: number, z: number) => Promise<void>;
+  updateGardenSettings: (patch: Partial<GardenSettings>) => void;
+
+  /* Pomodoro */
+  pomodoroConfig: PomodoroConfig;
+  updatePomodoroConfig: (patch: Partial<PomodoroConfig>) => void;
+  pomodoroLogs: PomodoroLog[];
+  pomodoroReady: PomodoroReady | null;
+  pomodoroStatsToday: PomodoroStats;
+  startPomodoro: (taskId?: string) => boolean;
+  startReadyPomodoroPhase: () => void;
+  dismissPomodoroReady: () => void;
+
+  /* Cloud sync (optional, requires a signed-in Supabase account) */
+  syncAvailable: boolean;
+  syncStatus: SyncStatusState;
+  syncNow: () => Promise<boolean>;
+  guestLocal: GuestSummary | null;
+  moveGuestDataIntoAccount: () => Promise<boolean>;
+  dismissGuestLocal: () => void;
+}
+
+export interface SyncStatusState {
+  syncing: boolean;
+  lastSyncAt: number | null;
+  error: string | null;
 }
 
 const Ctx = createContext<AppCtx | null>(null);
@@ -122,35 +296,35 @@ function seedCategories(): Category[] {
   return DEFAULT_CATEGORIES.map((c, i) => ({ ...c, id: uid(), createdAt: now + i }));
 }
 
-/* guard against double-seeding under React StrictMode in development */
-let seedingInFlight = false;
-
-function chime(): void {
-  try {
-    const AC: typeof AudioContext | undefined =
-      window.AudioContext ??
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AC) return;
-    const ctx = new AC();
-    [659.25, 830.61, 987.77].forEach((f, i) => {
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.type = "sine";
-      o.frequency.value = f;
-      const t0 = ctx.currentTime + i * 0.16;
-      g.gain.setValueAtTime(0.0001, t0);
-      g.gain.exponentialRampToValueAtTime(0.22, t0 + 0.025);
-      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.5);
-      o.connect(g).connect(ctx.destination);
-      o.start(t0);
-      o.stop(t0 + 0.55);
+/* Seed default categories once per database, serialized across StrictMode's
+   double-mount so concurrent boots can never insert duplicates. */
+let seedPromise: Promise<Category[]> | null = null;
+async function ensureCategories(): Promise<Category[]> {
+  const existing = await dbAll<Category>("categories");
+  if (existing.length > 0) return existing;
+  if (!seedPromise) {
+    seedPromise = (async () => {
+      const check = await dbAll<Category>("categories");
+      if (check.length > 0) return check;
+      const seeded = seedCategories();
+      await dbPutAll("categories", seeded);
+      return seeded;
+    })().finally(() => {
+      seedPromise = null;
     });
-  } catch {
-    /* audio is a nicety — never break on it */
   }
+  return seedPromise;
 }
 
-export function AppProvider({ children }: { children: ReactNode }) {
+const GROWTH_TOAST_KEY = "tempo.growthToastAt";
+
+export function AppProvider({
+  children,
+  userId = null,
+}: {
+  children: ReactNode;
+  userId?: string | null;
+}) {
   const [ready, setReady] = useState(false);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -168,9 +342,184 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return DEFAULT_SETTINGS;
   });
 
+  /* ------------------------- platform domain state ------------------------ */
+  const [goalConfig, setGoalConfig] = useState<GoalConfig>(DEFAULT_GOAL_CONFIG);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [garden, setGarden] = useState<GardenState>(() => defaultGarden());
+  const [pomodoroConfig, setPomodoroConfig] = useState<PomodoroConfig>(DEFAULT_POMODORO_CONFIG);
+  const [pomodoroLogs, setPomodoroLogs] = useState<PomodoroLog[]>([]);
+  const [pomodoroReady, setPomodoroReady] = useState<PomodoroReady | null>(null);
+  const [streakRecord, setStreakRecord] = useState<StreakRecord | null>(null);
+  const [clockTick, setClockTick] = useState(() => Date.now());
+
   const toastId = useRef(1);
   const timerRef = useRef<ActiveTimer | null>(null);
   timerRef.current = activeTimer;
+  const tasksRef = useRef<Task[]>([]);
+  tasksRef.current = tasks;
+  const gardenRef = useRef<GardenState>(garden);
+  gardenRef.current = garden;
+  const pomodoroConfigRef = useRef<PomodoroConfig>(pomodoroConfig);
+  pomodoroConfigRef.current = pomodoroConfig;
+  const settingsRef = useRef<Settings>(settings);
+  settingsRef.current = settings;
+
+  /* --------------------------- sync refs/state ---------------------------- */
+  const sessionsRef = useRef<Session[]>([]);
+  sessionsRef.current = sessions;
+  const categoriesRef = useRef<Category[]>([]);
+  categoriesRef.current = categories;
+  const pomodoroLogsRef = useRef<PomodoroLog[]>([]);
+  pomodoroLogsRef.current = pomodoroLogs;
+  const goalConfigRef = useRef<GoalConfig>(goalConfig);
+  goalConfigRef.current = goalConfig;
+  const streakRef = useRef<StreakRecord | null>(null);
+  streakRef.current = streakRecord;
+  const goalConfigAtRef = useRef(0);
+  const pomodoroConfigAtRef = useRef(0);
+  const resetAtRef = useRef(0);
+  const [tombstones, setTombstones] = useState<SyncTombstones>(() => emptyTombstones());
+  const tombstonesRef = useRef<SyncTombstones>(tombstones);
+  tombstonesRef.current = tombstones;
+  const syncAvailable = Boolean(userId && isSupabaseConfigured());
+  const [syncStatus, setSyncStatus] = useState<SyncStatusState>({
+    syncing: false,
+    lastSyncAt: null,
+    error: null,
+  });
+  const [guestLocal, setGuestLocal] = useState<GuestSummary | null>(null);
+  const mountedRef = useRef(true);
+  const syncInFlightRef = useRef(false);
+  const syncAgainRef = useRef(false);
+  const lastSyncedHashRef = useRef<string | null>(null);
+  const initialSyncDoneRef = useRef(false);
+  const performSyncRef = useRef<(opts?: { force?: boolean }) => Promise<boolean>>(async () => false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  /** Snapshot of everything syncable, built from the latest refs. */
+  const buildSnapshot = useCallback((): SyncSnapshot => {
+    const g = gardenRef.current;
+    return {
+      version: 2,
+      resetAt: resetAtRef.current,
+      sessions: [...sessionsRef.current].sort((a, b) => b.startedAt - a.startedAt),
+      tasks: [...tasksRef.current].sort((a, b) => b.updatedAt - a.updatedAt),
+      categories: categoriesRef.current.filter((c) => c.isCustom).map((c) => ({ ...c })),
+      garden: g,
+      goalConfig: goalConfigRef.current,
+      goalConfigAt: goalConfigAtRef.current,
+      pomodoroConfig: pomodoroConfigRef.current,
+      pomodoroConfigAt: pomodoroConfigAtRef.current,
+      pomodoroLogs: [...pomodoroLogsRef.current],
+      streakRecord: streakRef.current,
+      deleted: tombstonesRef.current,
+    };
+  }, []);
+
+  /** Write a merged snapshot into IndexedDB + React state. */
+  const applySnapshot = useCallback(async (merged: SyncSnapshot): Promise<void> => {
+    /* Sessions */
+    const prevSessions = sessionsRef.current;
+    const nextSessions = merged.sessions;
+    const nextSessionIds = new Set(nextSessions.map((s) => s.id));
+    const removedSessions = prevSessions.filter((s) => !nextSessionIds.has(s.id)).map((s) => s.id);
+    await dbPutAll("sessions", nextSessions);
+    for (const id of removedSessions) await dbDelete("sessions", id);
+    sessionsRef.current = nextSessions;
+    setSessions(nextSessions);
+
+    /* Tasks */
+    const prevTasks = tasksRef.current;
+    const nextTasks = merged.tasks;
+    const nextTaskIds = new Set(nextTasks.map((t) => t.id));
+    const removedTasks = prevTasks.filter((t) => !nextTaskIds.has(t.id)).map((t) => t.id);
+    await dbPutAll("tasks", nextTasks);
+    for (const id of removedTasks) await dbDelete("tasks", id);
+    tasksRef.current = nextTasks;
+    setTasks(nextTasks);
+
+    /* Custom categories — built-in categories stay local to each device */
+    const prevCats = categoriesRef.current;
+    const nextCustom = merged.categories;
+    const nextCustomIds = new Set(nextCustom.map((c) => c.id));
+    const removedCats = prevCats
+      .filter((c) => c.isCustom && !nextCustomIds.has(c.id))
+      .map((c) => c.id);
+    await dbPutAll("categories", nextCustom);
+    for (const id of removedCats) await dbDelete("categories", id);
+    const builtIns = prevCats.filter((c) => !c.isCustom);
+    const nextCats = [...builtIns, ...nextCustom];
+    categoriesRef.current = nextCats;
+    setCategories(nextCats);
+
+    /* Garden (includes growth events) */
+    gardenRef.current = merged.garden;
+    setGarden(merged.garden);
+    await dbPut("garden", merged.garden);
+    if (merged.garden.growthEvents.length > 0) {
+      await dbPutAll("growthEvents", merged.garden.growthEvents);
+    }
+
+    /* Pomodoro logs */
+    const prevLogs = pomodoroLogsRef.current;
+    const nextLogs = merged.pomodoroLogs;
+    const nextLogIds = new Set(nextLogs.map((l) => l.id));
+    const removedLogs = prevLogs.filter((l) => !nextLogIds.has(l.id)).map((l) => l.id);
+    await dbPutAll("pomodoro", nextLogs);
+    for (const id of removedLogs) await dbDelete("pomodoro", id);
+    pomodoroLogsRef.current = nextLogs;
+    setPomodoroLogs(nextLogs);
+
+    /* Goal config */
+    if (merged.goalConfig && JSON.stringify(merged.goalConfig) !== JSON.stringify(goalConfigRef.current)) {
+      goalConfigRef.current = merged.goalConfig;
+      setGoalConfig(merged.goalConfig);
+      await dbSetMeta("goalConfig", merged.goalConfig);
+    }
+    if (merged.goalConfigAt !== goalConfigAtRef.current) {
+      goalConfigAtRef.current = merged.goalConfigAt;
+      await dbSetMeta("goalConfigAt", merged.goalConfigAt);
+    }
+
+    /* Pomodoro config */
+    if (
+      merged.pomodoroConfig &&
+      JSON.stringify(merged.pomodoroConfig) !== JSON.stringify(pomodoroConfigRef.current)
+    ) {
+      pomodoroConfigRef.current = merged.pomodoroConfig;
+      setPomodoroConfig(merged.pomodoroConfig);
+      await dbSetMeta("pomodoroConfig", merged.pomodoroConfig);
+    }
+    if (merged.pomodoroConfigAt !== pomodoroConfigAtRef.current) {
+      pomodoroConfigAtRef.current = merged.pomodoroConfigAt;
+      await dbSetMeta("pomodoroConfigAt", merged.pomodoroConfigAt);
+    }
+
+    /* Streak record */
+    const prevStreak = streakRef.current;
+    const nextStreak = merged.streakRecord;
+    if (prevStreak?.longest !== nextStreak?.longest || prevStreak?.achievedAt !== nextStreak?.achievedAt) {
+      streakRef.current = nextStreak;
+      setStreakRecord(nextStreak);
+      if (nextStreak) await dbSetMeta("streakRecord", nextStreak);
+      else await dbDeleteMeta("streakRecord");
+    }
+
+    /* Tombstones + reset marker */
+    tombstonesRef.current = merged.deleted;
+    setTombstones(merged.deleted);
+    await dbSetMeta("syncTombstones", merged.deleted);
+    if (merged.resetAt !== resetAtRef.current) {
+      resetAtRef.current = merged.resetAt;
+      await dbSetMeta("syncResetAt", merged.resetAt);
+    }
+  }, []);
 
   /* ------------------------------ toasts -------------------------------- */
   const dismissToast = useCallback((id: number) => {
@@ -217,22 +566,98 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let alive = true;
     (async () => {
       try {
-        let cats = await dbAll<Category>("categories");
-        if (cats.length === 0 && !seedingInFlight) {
-          seedingInFlight = true;
-          cats = seedCategories();
-          await dbPutAll("categories", cats);
-        }
-        const sess = await dbAll<Session>("sessions");
+        const cats = await ensureCategories();
+        const [
+          sess,
+          at,
+          taskRows,
+          gardenRow,
+          logRows,
+          goalRaw,
+          pomoRaw,
+          streakRaw,
+          tombRaw,
+          resetRaw,
+          goalAtRaw,
+          pomoAtRaw,
+          lastSyncRaw,
+        ] = await Promise.all([
+          dbAll<Session>("sessions"),
+          dbGetMeta<ActiveTimer>("activeTimer"),
+          dbAll<Task>("tasks"),
+          dbGet<GardenState>("garden", "garden"),
+          dbAll<PomodoroLog>("pomodoro"),
+          dbGetMeta<GoalConfig>("goalConfig"),
+          dbGetMeta<PomodoroConfig>("pomodoroConfig"),
+          dbGetMeta<StreakRecord>("streakRecord"),
+          dbGetMeta<unknown>("syncTombstones"),
+          dbGetMeta<number>("syncResetAt"),
+          dbGetMeta<number>("goalConfigAt"),
+          dbGetMeta<number>("pomodoroConfigAt"),
+          dbGetMeta<number>("syncLastAt"),
+        ]);
         sess.sort((a, b) => b.startedAt - a.startedAt);
-        const at = await dbGetMeta<ActiveTimer>("activeTimer");
+        const g = gardenRow ?? defaultGarden();
+        if (!gardenRow) void dbPut("garden", g);
+        const logs = [...logRows].sort((a, b) => a.startedAt - b.startedAt);
+        const taskList = [...taskRows].sort((a, b) => b.updatedAt - a.updatedAt);
+        const goal = normalizeGoalConfig(goalRaw);
+        const pomo = normalizePomodoroConfig(pomoRaw);
+        const tomb = normalizeTombstones(tombRaw);
+        const resetAt = Number(resetRaw) || 0;
+        const goalAt = Number(goalAtRaw) || 0;
+        const pomoAt = Number(pomoAtRaw) || 0;
         if (!alive) return;
+
+        /* Update refs first so buildSnapshot() reflects the loaded state. */
+        categoriesRef.current = cats;
+        sessionsRef.current = sess;
+        tasksRef.current = taskList;
+        gardenRef.current = g;
+        pomodoroLogsRef.current = logs;
+        goalConfigRef.current = goal;
+        pomodoroConfigRef.current = pomo;
+        streakRef.current = streakRaw ?? null;
+        tombstonesRef.current = tomb;
+        resetAtRef.current = resetAt;
+        goalConfigAtRef.current = goalAt;
+        pomodoroConfigAtRef.current = pomoAt;
+
         setCategories(cats);
         setSessions(sess);
+        setTasks(taskList);
+        setGarden(g);
+        setPomodoroLogs(logs);
+        setGoalConfig(goal);
+        setPomodoroConfig(pomo);
+        setStreakRecord(streakRaw ?? null);
+        setTombstones(tomb);
+        setSyncStatus((s) => ({
+          ...s,
+          lastSyncAt: typeof lastSyncRaw === "number" ? lastSyncRaw : null,
+        }));
+        lastSyncedHashRef.current = JSON.stringify(buildSnapshot());
+
         if (at && (at.status === "running" || at.status === "paused") && at.startedAt > 0) {
-          // elapsed recomputes from timestamps automatically; `laps` is
-          // normalized so timers persisted before the lap feature still recover.
-          setActiveTimer({ ...at, laps: Array.isArray(at.laps) ? at.laps : [] });
+          setActiveTimer({
+            ...at,
+            laps: Array.isArray(at.laps) ? at.laps : [],
+            ...(at.pomodoro && typeof at.pomodoro.phase === "string" ? {} : { pomodoro: undefined }),
+          });
+        }
+
+        /* Offer to move pre-login local data into this empty account. */
+        if (userId) {
+          const userHasData =
+            sess.length > 0 ||
+            taskList.length > 0 ||
+            g.plants.length > 0 ||
+            cats.some((c) => c.isCustom) ||
+            logs.length > 0;
+          if (!userHasData) {
+            const summary = await readGuestSummary();
+            if (alive && summary.hasData) setGuestLocal(summary);
+          }
         }
       } catch {
         if (alive) toast("error", "Couldn't open the local database — data may not persist.");
@@ -245,6 +670,201 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /* ----------------------------- cloud sync ------------------------------ */
+  const addTombstone = useCallback((kind: keyof SyncTombstones, id: string) => {
+    const ts = Date.now();
+    setTombstones((prev) => {
+      const next: SyncTombstones = {
+        ...prev,
+        [kind]: { ...prev[kind], [id]: Math.max(prev[kind][id] ?? 0, ts) },
+      };
+      tombstonesRef.current = next;
+      dbSetMeta("syncTombstones", next).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const performSync = useCallback(
+    async (opts: { force?: boolean } = {}): Promise<boolean> => {
+      if (!syncAvailable || !userId) return false;
+      if (!mountedRef.current) return false;
+      if (syncInFlightRef.current) {
+        syncAgainRef.current = true;
+        return true;
+      }
+      syncInFlightRef.current = true;
+      setSyncStatus((s) => ({ ...s, syncing: true, error: null }));
+      try {
+        const local0 = buildSnapshot();
+        const res = await syncWithCloud(userId, local0, { force: opts.force });
+        if (!mountedRef.current) return false;
+        if (!res.ok) {
+          setSyncStatus((s) => ({ ...s, syncing: false, error: res.error ?? "Sync failed." }));
+          return false;
+        }
+        /* Merge again with anything that changed locally while in flight. */
+        const localNow = buildSnapshot();
+        const finalSnap = opts.force ? res.snapshot : mergeSnapshots(localNow, res.snapshot);
+        await applySnapshot(finalSnap);
+        if (!mountedRef.current) return false;
+        const lastSyncAt = Date.now();
+        lastSyncedHashRef.current = JSON.stringify(buildSnapshot());
+        await dbSetMeta("syncLastAt", lastSyncAt);
+        setSyncStatus({ syncing: false, lastSyncAt, error: null });
+        if (!opts.force && JSON.stringify(localNow) !== JSON.stringify(finalSnap)) {
+          syncAgainRef.current = true;
+        }
+        return true;
+      } catch (err) {
+        if (mountedRef.current) {
+          setSyncStatus((s) => ({
+            ...s,
+            syncing: false,
+            error: err instanceof Error ? err.message : "Sync failed.",
+          }));
+        }
+        return false;
+      } finally {
+        syncInFlightRef.current = false;
+        if (syncAgainRef.current && mountedRef.current) {
+          syncAgainRef.current = false;
+          window.setTimeout(() => {
+            void performSyncRef.current();
+          }, 500);
+        }
+      }
+    },
+    [applySnapshot, buildSnapshot, syncAvailable, userId],
+  );
+
+  performSyncRef.current = performSync;
+
+  const syncNow = useCallback(() => performSync(), [performSync]);
+
+  const moveGuestDataIntoAccount = useCallback(async (): Promise<boolean> => {
+    if (!syncAvailable || !userId) return false;
+    try {
+      await adoptGuestData();
+      setGuestLocal(null);
+      window.location.reload();
+      return true;
+    } catch (err) {
+      toast("error", err instanceof Error ? err.message : "Couldn't move local data into your account.");
+      return false;
+    }
+  }, [syncAvailable, toast, userId]);
+
+  const dismissGuestLocal = useCallback(() => setGuestLocal(null), []);
+
+  /* Initial sync after boot (signed-in + configured only). */
+  useEffect(() => {
+    if (!ready || !syncAvailable || initialSyncDoneRef.current) return;
+    initialSyncDoneRef.current = true;
+    void performSyncRef.current();
+  }, [ready, syncAvailable]);
+
+  /* Push local changes (debounced) — skipped when nothing changed since last sync. */
+  useEffect(() => {
+    if (!ready || !syncAvailable) return;
+    const hash = JSON.stringify(buildSnapshot());
+    if (lastSyncedHashRef.current === hash) return;
+    const id = window.setTimeout(() => {
+      if (!mountedRef.current) return;
+      if (JSON.stringify(buildSnapshot()) === lastSyncedHashRef.current) return;
+      void performSyncRef.current();
+    }, 1500);
+    return () => window.clearTimeout(id);
+  }, [
+    ready,
+    syncAvailable,
+    buildSnapshot,
+    sessions,
+    tasks,
+    categories,
+    garden,
+    goalConfig,
+    pomodoroConfig,
+    pomodoroLogs,
+    streakRecord,
+    tombstones,
+  ]);
+
+  /* Catch up when the connection returns or the tab becomes visible again. */
+  useEffect(() => {
+    if (!ready || !syncAvailable) return;
+    const onOnline = () => {
+      void performSyncRef.current();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void performSyncRef.current();
+    };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [ready, syncAvailable]);
+
+  /* ------------------------- live goal clock ----------------------------- */
+  useEffect(() => {
+    if (!ready) return;
+    const tick = () => setClockTick(Date.now());
+    tick();
+    const id = window.setInterval(tick, 60_000);
+    const onVis = () => tick();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [ready]);
+
+  const goalTimeline = useMemo(
+    () => buildGoalTimeline(sessions, goalConfig, clockTick),
+    [sessions, goalConfig, clockTick],
+  );
+
+  /* Plants planted with "lock goal" hold the goal settings until maturity. */
+  const goalLock = useMemo(() => goalLockInfo(garden), [garden]);
+
+  const pomodoroStatsToday = useMemo(
+    () => pomodoroStatsForDay(sessions, pomodoroLogs, clockTick),
+    [sessions, pomodoroLogs, clockTick],
+  );
+
+  /* --------------------------- completion sound --------------------------- */
+  /* Unlock audio on the first user gesture so a later background chime is allowed. */
+  useEffect(() => {
+    const unlock = () => unlockAudio();
+    window.addEventListener("pointerdown", unlock, { once: true, capture: true });
+    window.addEventListener("keydown", unlock, { once: true, capture: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock, true);
+      window.removeEventListener("keydown", unlock, true);
+    };
+  }, []);
+
+  /* Pre-schedule the chime on the audio clock for running countdowns (and
+     Pomodoro phases). Reschedules on resume and cancels on pause/stop. */
+  useEffect(() => {
+    const t = activeTimer;
+    if (!t || t.timerType !== "countdown" || t.status !== "running" || t.resumeAt == null) {
+      cancelCompletion();
+      return;
+    }
+    const allowed = settings.timerSound && (t.pomodoro ? pomodoroConfig.sound : true);
+    if (!allowed) {
+      cancelCompletion();
+      return;
+    }
+    const remaining = Math.max(0, t.countdownMs - getElapsed(t, Date.now()));
+    scheduleCompletion(chimeKindForTimer(t), remaining);
+  }, [activeTimer, settings.timerSound, pomodoroConfig.sound]);
+
+  /* Stop any scheduled/looping audio when the provider unmounts (sign-out, etc.). */
+  useEffect(() => () => cancelCompletion(), []);
 
   /* --------------------------- timer tick engine ------------------------- */
   const finishCountdownRef = useRef<() => void>(() => {});
@@ -286,12 +906,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
     else dbDeleteMeta("activeTimer").catch(() => {});
   }, []);
 
-  const startTimer = useCallback(
-    (form: StartForm): boolean => {
+  const beginTimer = useCallback(
+    (t: ActiveTimer, message: string): boolean => {
       if (timerRef.current) {
         toast("error", "A timer is already running — finish or cancel it first.");
         return false;
       }
+      unlockAudio(); // this call happens inside a click/key gesture
+      persistTimer(t);
+      setTimesUp(null);
+      setPomodoroReady(null);
+      toast("success", message);
+      return true;
+    },
+    [persistTimer, toast],
+  );
+
+  const startTimer = useCallback(
+    (form: StartForm): boolean => {
       const category = cleanText(form.category);
       if (!category) {
         toast("error", "Pick a subject or category before starting.");
@@ -315,13 +947,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         countdownMs: form.timerType === "countdown" ? Math.round(form.countdownMs) : 0,
         status: "running",
         laps: [],
+        ...(form.taskId ? { taskId: form.taskId } : {}),
       };
-      persistTimer(t);
-      setTimesUp(null);
-      toast("success", `Tracking started · ${category}`);
-      return true;
+      return beginTimer(t, `Tracking started · ${category}`);
     },
-    [persistTimer, toast],
+    [beginTimer, toast],
   );
 
   /**
@@ -333,10 +963,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
    */
   const continueSession = useCallback(
     (session: Session): boolean => {
-      if (timerRef.current) {
-        toast("error", "A timer is already running — finish or cancel it first.");
-        return false;
-      }
       const now = Date.now();
       const t: ActiveTimer = {
         mode: session.mode,
@@ -344,23 +970,492 @@ export function AppProvider({ children }: { children: ReactNode }) {
         topic: session.topic,
         task: session.task,
         timerType: session.timerType,
-        startedAt: now, // new segment start
+        startedAt: now,
         resumeAt: now,
-        accumulatedMs: session.duration, // resume from previous active time
+        accumulatedMs: session.duration,
         pausedAt: null,
-        countdownMs: 0, // continuation is always stopwatch-style (no countdown reset)
+        countdownMs: 0,
         status: "running",
-        laps: [], // new lap sequence for this continuation
-        continuesSessionId: session.id, // signal to stopAndSave to update this session
+        laps: [],
+        continuesSessionId: session.id,
+        ...(session.taskId ? { taskId: session.taskId } : {}),
       };
-      persistTimer(t);
-      setTimesUp(null);
-      toast("success", `Continuing · ${session.category} · from ${fmtDur(session.duration)}`);
-      return true;
+      return beginTimer(t, `Continuing · ${session.category} · from ${fmtDur(session.duration)}`);
     },
-    [persistTimer, toast],
+    [beginTimer],
   );
 
+  /* ------------------------- task helpers (refs) -------------------------- */
+  const replaceTask = useCallback((task: Task) => {
+    const prev = tasksRef.current;
+    const exists = prev.some((t) => t.id === task.id);
+    const next = exists ? prev.map((t) => (t.id === task.id ? task : t)) : [task, ...prev];
+    tasksRef.current = next;
+    setTasks(next);
+  }, []);
+
+  const persistTask = useCallback(
+    (task: Task) => {
+      replaceTask(task);
+      dbPut("tasks", task).catch(() => toast("error", "Task saved in memory, but the local write failed."));
+    },
+    [replaceTask, toast],
+  );
+
+  const appendTaskEvent = useCallback(
+    (taskId: string, event: TaskActivity) => {
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (!task) return;
+      persistTask(appendActivity(task, event));
+    },
+    [persistTask],
+  );
+
+  const applySessionToTask = useCallback(
+    (session: Session) => {
+      if (!session.taskId) return;
+      const task = tasksRef.current.find((t) => t.id === session.taskId);
+      if (!task) return;
+      persistTask(syncTaskFocus(task, session));
+    },
+    [persistTask],
+  );
+
+  const removeSessionFromTasks = useCallback(
+    (sessionId: string) => {
+      const affected = tasksRef.current.filter((t) =>
+        t.activity.some((a) => a.type === "focus" && a.sessionId === sessionId),
+      );
+      for (const task of affected) {
+        const next: Task = {
+          ...task,
+          activity: task.activity.filter((a) => !(a.type === "focus" && a.sessionId === sessionId)),
+          updatedAt: Date.now(),
+        };
+        next.actualFocusMs = next.activity
+          .filter((a) => a.type === "focus")
+          .reduce((sum, a) => sum + Math.max(0, a.durationMs ?? 0), 0);
+        persistTask(next);
+      }
+    },
+    [persistTask],
+  );
+
+  /* ------------------------------ pomodoro -------------------------------- */
+  const appendPomodoroLog = useCallback((log: PomodoroLog) => {
+    setPomodoroLogs((prev) => [...prev, log].slice(-3000));
+    dbPut("pomodoro", log).catch(() => {});
+  }, []);
+
+  const notify = useCallback((title: string, body: string) => {
+    try {
+      if (!pomodoroConfigRef.current.notifications) return;
+      if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+      new Notification(title, { body });
+    } catch {
+      /* notifications are a nicety */
+    }
+  }, []);
+
+  const beginPomodoroPhase = useCallback(
+    (phase: PomodoroPhase, cycle: number, taskId?: string): boolean => {
+      if (timerRef.current) {
+        toast("error", "A timer is already running — finish or cancel it first.");
+        return false;
+      }
+      const task = taskId ? tasksRef.current.find((t) => t.id === taskId) : undefined;
+      const now = Date.now();
+      const durationMs = phaseDuration(pomodoroConfigRef.current, phase);
+      const t: ActiveTimer = {
+        mode: phase === "focus" ? "study" : "other",
+        category: phase === "focus" ? task?.subject ?? "Pomodoro" : "Break",
+        topic: phase === "focus" ? task?.chapter ?? "Focus" : phaseLabel(phase),
+        task: phase === "focus" ? task?.title ?? "Pomodoro focus" : "Recovery break",
+        timerType: "countdown",
+        startedAt: now,
+        resumeAt: now,
+        accumulatedMs: 0,
+        pausedAt: null,
+        countdownMs: durationMs,
+        status: "running",
+        laps: [],
+        pomodoro: { phase, cycle, ...(taskId ? { taskId } : {}) },
+        ...(taskId ? { taskId } : {}),
+      };
+      const ok = beginTimer(
+        t,
+        `${phaseLabel(phase)} started · ${fmtDur(durationMs)}${task ? ` · ${task.title}` : ""}`,
+      );
+      if (ok && phase === "focus" && task) {
+        persistTask(startTaskState(task, now));
+      }
+      return ok;
+    },
+    [beginTimer, persistTask, toast],
+  );
+
+  const startPomodoro = useCallback(
+    (taskId?: string): boolean => beginPomodoroPhase("focus", 1, taskId),
+    [beginPomodoroPhase],
+  );
+
+  const startReadyPomodoroPhase = useCallback(() => {
+    const readyPhase = pomodoroReady;
+    if (!readyPhase) return;
+    setPomodoroReady(null);
+    beginPomodoroPhase(readyPhase.phase, readyPhase.cycle, readyPhase.taskId);
+  }, [beginPomodoroPhase, pomodoroReady]);
+
+  const dismissPomodoroReady = useCallback(() => setPomodoroReady(null), []);
+
+  /* ------------------------------ task CRUD ------------------------------- */
+  const createTask = useCallback(
+    async (input: TaskInput): Promise<Task> => {
+      const task = makeTask(input);
+      persistTask(task);
+      toast("success", `Task created · ${task.title}`);
+      return task;
+    },
+    [persistTask, toast],
+  );
+
+  const updateTask = useCallback(
+    async (id: string, patch: TaskPatch) => {
+      const task = tasksRef.current.find((t) => t.id === id);
+      if (!task) return;
+      const now = Date.now();
+      const next: Task = { ...task, ...patch, updatedAt: now };
+      if (patch.title != null) next.title = cleanText(patch.title) || task.title;
+      if (patch.description != null) next.description = cleanText(patch.description);
+      if (patch.subject != null) next.subject = cleanText(patch.subject) || task.subject;
+      if (patch.chapter != null) next.chapter = cleanText(patch.chapter) || task.chapter;
+      if (patch.topic != null) next.topic = cleanText(patch.topic) || undefined;
+      if (patch.notes != null) next.notes = cleanText(patch.notes);
+      if (patch.tags != null) next.tags = patch.tags.map((t) => cleanText(t)).filter(Boolean).slice(0, 12);
+
+      let out = next;
+      const editedFields: string[] = [];
+      if (patch.scheduledAt !== undefined && patch.scheduledAt !== task.scheduledAt) {
+        out = appendActivity(out, activity("scheduled", "Schedule updated", {
+          at: now,
+          detail: patch.scheduledAt ? new Date(patch.scheduledAt).toLocaleString() : "Unscheduled",
+        }));
+      }
+      if (patch.deadlineAt !== undefined && patch.deadlineAt !== task.deadlineAt) {
+        out = appendActivity(out, activity("deadline", "Deadline updated", {
+          at: now,
+          detail: patch.deadlineAt ? new Date(patch.deadlineAt).toLocaleString() : "No deadline",
+        }));
+      }
+      const comparable: Array<keyof TaskPatch> = [
+        "title",
+        "description",
+        "subject",
+        "chapter",
+        "topic",
+        "estimatedMs",
+        "priority",
+        "reminderAt",
+        "notes",
+        "tags",
+      ];
+      for (const key of comparable) {
+        if (patch[key] === undefined) continue;
+        const before = JSON.stringify(task[key] ?? null);
+        const after = JSON.stringify(out[key] ?? null);
+        if (before !== after) editedFields.push(key);
+      }
+      if (editedFields.length > 0) {
+        out = appendActivity(out, activity("edited", "Task edited", {
+          at: now,
+          detail: editedFields.join(", "),
+        }));
+      }
+      persistTask(out);
+    },
+    [persistTask],
+  );
+
+  const deleteTask = useCallback(
+    async (id: string) => {
+      const task = tasksRef.current.find((t) => t.id === id);
+      tasksRef.current = tasksRef.current.filter((t) => t.id !== id);
+      setTasks(tasksRef.current);
+      await dbDelete("tasks", id);
+      addTombstone("tasks", id);
+      toast("info", `Task deleted${task ? ` · ${task.title}` : ""}. Its activity history is removed with it.`);
+    },
+    [addTombstone, toast],
+  );
+
+  const setTaskStatus = useCallback(
+    async (id: string, action: TaskStatusAction) => {
+      const task = tasksRef.current.find((t) => t.id === id);
+      if (!task) return;
+      const now = Date.now();
+      let next = task;
+      if (action === "start") next = startTaskState(task, now);
+      if (action === "pause") next = pauseTaskState(task, now);
+      if (action === "resume") next = resumeTaskState(task, now);
+      if (action === "complete") next = completeTaskState(task, now);
+      if (action === "reopen") next = reopenTaskState(task, now);
+      if (next !== task) persistTask(next);
+    },
+    [persistTask],
+  );
+
+  const toggleSubtask = useCallback(
+    async (taskId: string, subtaskId: string) => {
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (!task) return;
+      persistTask(toggleSubtaskState(task, subtaskId));
+    },
+    [persistTask],
+  );
+
+  const addSubtask = useCallback(
+    async (taskId: string, title: string) => {
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (!task) return;
+      const next = addSubtaskState(task, title);
+      if (next !== task) persistTask(next);
+    },
+    [persistTask],
+  );
+
+  const editSubtask = useCallback(
+    async (taskId: string, subtaskId: string, patch: Partial<Pick<Subtask, "title" | "notes">>) => {
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (!task) return;
+      persistTask(updateSubtaskState(task, subtaskId, patch));
+    },
+    [persistTask],
+  );
+
+  const deleteSubtask = useCallback(
+    async (taskId: string, subtaskId: string) => {
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (!task) return;
+      persistTask(deleteSubtaskState(task, subtaskId));
+    },
+    [persistTask],
+  );
+
+  const moveSubtask = useCallback(
+    async (taskId: string, subtaskId: string, direction: -1 | 1) => {
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (!task) return;
+      persistTask(moveSubtaskState(task, subtaskId, direction));
+    },
+    [persistTask],
+  );
+
+  const startTask = useCallback(
+    (taskId: string): boolean => {
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (!task) return false;
+      if (timerRef.current) {
+        toast("error", "A timer is already running — finish or cancel it first.");
+        return false;
+      }
+      const ok = startTimer({
+        mode: "study",
+        category: task.subject,
+        topic: task.chapter,
+        task: task.title,
+        timerType: "stopwatch",
+        countdownMs: 0,
+        taskId: task.id,
+      });
+      if (ok) persistTask(startTaskState(task, Date.now()));
+      return ok;
+    },
+    [persistTask, startTimer, toast],
+  );
+
+  /* ------------------------------- garden --------------------------------- */
+  const persistGarden = useCallback(
+    (next: GardenState) => {
+      gardenRef.current = next;
+      setGarden(next);
+      dbPut("garden", next).catch(() => toast("error", "Garden saved in memory, but the local write failed."));
+    },
+    [toast],
+  );
+
+  const plant = useCallback(
+    (speciesId: string, x: number, z: number, lockGoal = false) => {
+      const result = plantSpeciesState(gardenRef.current, speciesId, x, z, Date.now(), lockGoal);
+      if (!result.plant) {
+        toast("warn", result.reason ?? "That plant can't be placed here.");
+        return { ok: false, reason: result.reason };
+      }
+      persistGarden(result.garden);
+      toast(
+        "success",
+        lockGoal
+          ? `${result.plant.name} planted — goal settings are locked until it matures.`
+          : `${result.plant.name} planted — it grows with every completed goal day.`,
+      );
+      return { ok: true, plant: result.plant };
+    },
+    [persistGarden, toast],
+  );
+
+  const removePlant = useCallback(
+    async (plantId: string) => {
+      const current = gardenRef.current;
+      const target = current.plants.find((p) => p.id === plantId);
+      const next = removePlantState(current, plantId);
+      persistGarden(next);
+      addTombstone("plants", plantId);
+      const unlockedByRemoval = goalLockInfo(current).locked && !goalLockInfo(next).locked;
+      toast(
+        "info",
+        unlockedByRemoval
+          ? `${target?.name ?? "Plant"} removed. Goal settings are unlocked again.`
+          : `${target?.name ?? "Plant"} removed. Earned growth credits are kept.`,
+      );
+    },
+    [addTombstone, persistGarden, toast],
+  );
+
+  const movePlant = useCallback(
+    async (plantId: string, x: number, z: number) => {
+      persistGarden(movePlantState(gardenRef.current, plantId, x, z));
+    },
+    [persistGarden],
+  );
+
+  const updateGardenSettings = useCallback(
+    (patch: Partial<GardenSettings>) => {
+      persistGarden(updateGardenSettingsState(gardenRef.current, patch));
+    },
+    [persistGarden],
+  );
+
+  /* --------------------- growth reconciliation (once) --------------------- */
+  const reconcileLock = useRef(false);
+  useEffect(() => {
+    if (!ready || reconcileLock.current) return;
+    if (goalTimeline.growthBlocked) return;
+    const earned = goalTimeline.creditsEarned;
+    const current = gardenRef.current;
+    if (earned <= current.creditsApplied) return;
+    reconcileLock.current = true;
+    try {
+      const result = reconcileGarden(
+        current,
+        earned,
+        goalTimeline.completeDayKeys,
+        Date.now(),
+      );
+      if (result.applied > 0 || result.newlyUnlocked.length > 0) {
+        const wasLocked = goalLockInfo(current).locked;
+        persistGarden(result.garden);
+        if (wasLocked && !goalLockInfo(result.garden).locked) {
+          toast("info", "Plant matured — goal settings are unlocked again.");
+        }
+        if (result.newEvents.length > 0) {
+          void dbPutAll("growthEvents", result.newEvents);
+        }
+        if (result.applied > 0) {
+          const lastToast = Number(localStorage.getItem(GROWTH_TOAST_KEY) ?? 0);
+          if (Date.now() - lastToast > 60_000) {
+            try {
+              localStorage.setItem(GROWTH_TOAST_KEY, String(Date.now()));
+            } catch {
+              /* ignore */
+            }
+            toast(
+              "success",
+              `Garden grew · +${result.applied} virtual month${result.applied === 1 ? "" : "s"}${
+                result.garden.plants.length > 0
+                  ? ` across ${result.garden.plants.length} plant${result.garden.plants.length === 1 ? "" : "s"}`
+                  : ""
+              }.`,
+            );
+          }
+        }
+        if (result.newlyUnlocked.length > 0) {
+          toast("info", `New species unlocked · ${result.newlyUnlocked.map((s) => s.name).join(", ")}`);
+        }
+      }
+    } finally {
+      reconcileLock.current = false;
+    }
+  }, [
+    ready,
+    goalTimeline.creditsEarned,
+    goalTimeline.growthBlocked,
+    goalTimeline.completeDayKeys,
+    persistGarden,
+    toast,
+  ]);
+
+  /* --------------------------- streak record ------------------------------ */
+  useEffect(() => {
+    if (!ready) return;
+    const longest = goalTimeline.streak.longest;
+    if (longest > (streakRecord?.longest ?? 0)) {
+      const next = { longest, achievedAt: Date.now() };
+      setStreakRecord(next);
+      dbSetMeta("streakRecord", next).catch(() => {});
+    }
+  }, [ready, goalTimeline.streak.longest, streakRecord]);
+
+  /* ------------------------- goal / pomodoro config ----------------------- */
+  const updateGoalConfig = useCallback(
+    (patch: Partial<GoalConfig>) => {
+      const lock = goalLockInfo(gardenRef.current);
+      if (lock.locked) {
+        const keeper = lock.keepers[0];
+        toast(
+          "warn",
+          `Goal is locked until ${keeper.name} matures (${keeper.remainingMonths} virtual month${keeper.remainingMonths === 1 ? "" : "s"} left).`,
+        );
+        return;
+      }
+      setGoalConfig((prev) => {
+        const next = normalizeGoalConfig({ ...prev, ...patch });
+        const at = Date.now();
+        goalConfigRef.current = next;
+        goalConfigAtRef.current = at;
+        dbSetMeta("goalConfig", next).catch(() => {});
+        dbSetMeta("goalConfigAt", at).catch(() => {});
+        return next;
+      });
+    },
+    [toast],
+  );
+
+  const updatePomodoroConfig = useCallback(
+    (patch: Partial<PomodoroConfig>) => {
+      setPomodoroConfig((prev) => {
+        const next = normalizePomodoroConfig({ ...prev, ...patch });
+        const at = Date.now();
+        pomodoroConfigRef.current = next;
+        pomodoroConfigAtRef.current = at;
+        dbSetMeta("pomodoroConfig", next).catch(() => {});
+        dbSetMeta("pomodoroConfigAt", at).catch(() => {});
+        return next;
+      });
+      if (patch.notifications) {
+        try {
+          if (typeof Notification !== "undefined" && Notification.permission === "default") {
+            void Notification.requestPermission();
+          } else if (typeof Notification !== "undefined" && Notification.permission === "denied") {
+            toast("warn", "Notifications are blocked in your browser settings.");
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+    [toast],
+  );
+
+  /* ------------------------------ timer controls -------------------------- */
   const pauseTimer = useCallback(() => {
     const t = timerRef.current;
     if (!t || t.status !== "running" || t.resumeAt == null) return;
@@ -372,15 +1467,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
       pausedAt: now,
       status: "paused",
     });
+    if (t.taskId) appendTaskEvent(t.taskId, activity("paused", "Timer paused"));
     toast("info", "Timer paused — your time is safe.");
-  }, [persistTimer, toast]);
+  }, [appendTaskEvent, persistTimer, toast]);
 
   const resumeTimer = useCallback(() => {
     const t = timerRef.current;
     if (!t || t.status !== "paused") return;
+    unlockAudio();
     persistTimer({ ...t, resumeAt: Date.now(), pausedAt: null, status: "running" });
+    if (t.taskId) appendTaskEvent(t.taskId, activity("resumed", "Timer resumed"));
     toast("info", "Resumed — keep going.");
-  }, [persistTimer, toast]);
+  }, [appendTaskEvent, persistTimer, toast]);
 
   /**
    * Lap / split. Pure timestamp math:
@@ -401,7 +1499,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       timestamp: now,
       lapDuration: Math.max(0, Math.round(total - prevTotal)),
       totalElapsed: Math.round(total),
-      /* countdown only — clamped so it can never go negative */
       ...(t.timerType === "countdown"
         ? { remaining: Math.max(0, Math.round(t.countdownMs - total)) }
         : {}),
@@ -415,7 +1512,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const buildSession = useCallback((t: ActiveTimer, endedAt: number, duration: number): Session => {
     const laps = Array.isArray(t.laps) ? t.laps : [];
-    // Build the current segment (start→end of this timer run)
     const segment: Segment = {
       startedAt: t.startedAt,
       endedAt,
@@ -434,9 +1530,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       duration,
       pausedMs: Math.max(0, endedAt - t.startedAt - duration),
       segments: [segment],
-      // laps are subdivisions of `duration` — saved as-is, no final lap is invented
       ...(laps.length > 0 ? { laps: [...laps] } : {}),
+      ...(t.taskId ? { taskId: t.taskId } : {}),
+      ...(t.pomodoro?.phase === "focus" ? { pomodoro: true, pomodoroPhase: "focus" as const } : {}),
       createdAt: Date.now(),
+      updatedAt: Date.now(),
     };
   }, []);
 
@@ -445,13 +1543,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!t) return null;
     const now = Date.now();
     const duration = Math.round(getElapsed(t, now));
+
+    /* Breaks are logged, never saved as study sessions. */
+    if (t.pomodoro && t.pomodoro.phase !== "focus") {
+      clearTimer();
+      appendPomodoroLog({
+        id: uid(),
+        phase: t.pomodoro.phase,
+        cycle: t.pomodoro.cycle,
+        startedAt: t.startedAt,
+        endedAt: now,
+        durationMs: Math.max(0, Math.min(duration, t.countdownMs)),
+        ...(t.taskId ? { taskId: t.taskId } : {}),
+      });
+      toast("info", "Break ended — break time never counts as study.");
+      return null;
+    }
+
     clearTimer();
     if (duration < 1000) {
       toast("warn", "Session was under a second — nothing was saved.");
       return null;
     }
 
-    // If this timer is continuing an existing session, update it instead of creating a new one
     if (t.continuesSessionId) {
       const existing = sessions.find((s) => s.id === t.continuesSessionId);
       if (existing) {
@@ -468,14 +1582,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
           duration: existing.duration + duration,
           pausedMs: existing.pausedMs + Math.max(0, now - t.startedAt - duration),
           segments: [...segments, newSegment],
-          // Merge laps if any were recorded in this continuation
-          ...(t.laps.length > 0 || existing.laps ? {
-            laps: [...(existing.laps || []), ...t.laps.map((l, i) => ({
-              ...l,
-              lapNumber: (existing.laps?.length || 0) + i + 1,
-              totalElapsed: existing.duration + l.totalElapsed,
-            }))],
-          } : {}),
+          ...(t.laps.length > 0 || existing.laps
+            ? {
+                laps: [
+                  ...(existing.laps || []),
+                  ...t.laps.map((l, i) => ({
+                    ...l,
+                    lapNumber: (existing.laps?.length || 0) + i + 1,
+                    totalElapsed: existing.duration + l.totalElapsed,
+                  })),
+                ],
+              }
+            : {}),
+          ...(t.taskId ? { taskId: t.taskId } : {}),
+          ...(t.pomodoro?.phase === "focus" ? { pomodoro: true, pomodoroPhase: "focus" as const } : {}),
+          updatedAt: now,
         };
         try {
           await dbPut("sessions", updated);
@@ -483,12 +1604,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
           toast("error", "Saved in memory, but writing to the local database failed.");
         }
         setSessions((prev) => [updated, ...prev.filter((s) => s.id !== updated.id)]);
+        applySessionToTask(updated);
         toast("success", `Continued · ${t.category} · +${fmtDur(duration)} · total ${fmtDur(updated.duration)}`);
         return updated;
       }
     }
 
-    // Otherwise create a new session
     const session = buildSession(t, now, duration);
     try {
       await dbPut("sessions", session);
@@ -496,49 +1617,103 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toast("error", "Saved in memory, but writing to the local database failed.");
     }
     setSessions((prev) => [session, ...prev]);
+    applySessionToTask(session);
     toast("success", `Saved · ${t.category} · ${fmtDur(duration)}`);
     return session;
-  }, [buildSession, clearTimer, toast, sessions]);
+  }, [appendPomodoroLog, applySessionToTask, buildSession, clearTimer, sessions, toast]);
 
   /* Countdown reaching 0 — exact end instant derived from timestamps. */
   finishCountdownRef.current = () => {
     const t = timerRef.current;
     if (!t || t.timerType !== "countdown" || t.status !== "running" || t.resumeAt == null) return;
     const endedAt = t.resumeAt + (t.countdownMs - t.accumulatedMs);
+
+    if (t.pomodoro) {
+      const meta: PomodoroPhaseMeta = t.pomodoro;
+      const duration = t.countdownMs;
+      clearTimer();
+      appendPomodoroLog({
+        id: uid(),
+        phase: meta.phase,
+        cycle: meta.cycle,
+        startedAt: t.startedAt,
+        endedAt,
+        durationMs: duration,
+        ...(meta.taskId ? { taskId: meta.taskId } : {}),
+      });
+
+      if (meta.phase === "focus") {
+        const session = buildSession(t, endedAt, duration);
+        dbPut("sessions", session).catch(() => {});
+        setSessions((prev) => [session, ...prev]);
+        applySessionToTask(session);
+        setTimesUp(session);
+      }
+
+      const config = pomodoroConfigRef.current;
+      if (config.sound && settingsRef.current.timerSound) {
+        completeChime(meta.phase === "focus" ? "focus" : "break", { vibrate: true });
+      }
+      notify(
+        `${phaseLabel(meta.phase)} complete`,
+        meta.phase === "focus" ? "Time for a break." : "Ready for the next focus cycle?",
+      );
+      const next = nextPomodoroPhase(config, meta.phase, meta.cycle);
+      if (config.autoStart) {
+        beginPomodoroPhase(next.phase, next.cycle, meta.taskId);
+      } else {
+        setPomodoroReady({
+          phase: next.phase,
+          cycle: next.cycle,
+          durationMs: next.durationMs,
+          ...(meta.taskId ? { taskId: meta.taskId } : {}),
+        });
+        toast("info", `${phaseLabel(next.phase)} ready · ${fmtDur(next.durationMs)}`);
+      }
+      return;
+    }
+
     const session = buildSession(t, endedAt, t.countdownMs);
     clearTimer();
     dbPut("sessions", session).catch(() => {});
     setSessions((prev) => [session, ...prev]);
+    applySessionToTask(session);
     setTimesUp(session);
-    chime();
+    if (settingsRef.current.timerSound) completeChime("countdown", { vibrate: true });
     toast("success", "Time's up! Countdown session saved.");
   };
 
   const cancelTimer = useCallback(() => {
-    if (!timerRef.current) return;
+    const t = timerRef.current;
+    if (!t) return;
+    if (t.taskId) appendTaskEvent(t.taskId, activity("cancelled", "Timer cancelled"));
     clearTimer();
     toast("info", "Session cancelled — nothing was saved.");
-  }, [clearTimer, toast]);
+  }, [appendTaskEvent, clearTimer, toast]);
 
   /* ------------------------------ session CRUD ---------------------------- */
   const updateSession = useCallback(
     async (s: Session) => {
-      await dbPut("sessions", s);
+      const next: Session = { ...s, updatedAt: Date.now() };
+      await dbPut("sessions", next);
       setSessions((prev) =>
-        [s, ...prev.filter((x) => x.id !== s.id)].sort((a, b) => b.startedAt - a.startedAt),
+        [next, ...prev.filter((x) => x.id !== next.id)].sort((a, b) => b.startedAt - a.startedAt),
       );
+      applySessionToTask(next);
       toast("success", "Session updated.");
     },
-    [toast],
+    [applySessionToTask, toast],
   );
 
   const deleteSession = useCallback(
     async (id: string) => {
       await dbDelete("sessions", id);
       setSessions((prev) => prev.filter((x) => x.id !== id));
+      removeSessionFromTasks(id);
+      addTombstone("sessions", id);
       toast("info", "Session deleted.");
     },
-    [toast],
+    [addTombstone, removeSessionFromTasks, toast],
   );
 
   /* ------------------------------ categories ------------------------------ */
@@ -574,20 +1749,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       await dbDelete("categories", id);
       setCategories((prev) => prev.filter((c) => c.id !== id));
+      addTombstone("categories", id);
       toast("info", `“${cat.name}” deleted. Past sessions keep their label.`);
     },
-    [categories, toast],
+    [addTombstone, categories, toast],
   );
 
   /* ------------------------------ data tools ------------------------------ */
   const exportJSON = useCallback(() => {
     const payload: BackupPayload = {
       app: "tempo-tracker",
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       sessions,
       categories,
       settings,
+      tasks,
+      garden,
+      goalConfig,
+      pomodoroConfig,
+      growthEvents: garden.growthEvents,
     };
     const blobText = JSON.stringify(payload, null, 2);
     const a = document.createElement("a");
@@ -597,7 +1778,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     a.click();
     a.remove();
     toast("success", "Backup exported · study-tracker-backup.json");
-  }, [sessions, categories, settings, toast]);
+  }, [sessions, categories, settings, tasks, garden, goalConfig, pomodoroConfig, toast]);
 
   const exportCSV = useCallback(() => {
     const csv = sessionsToCSV(sessions);
@@ -614,11 +1795,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (payload: BackupPayload, strategy: "merge" | "replace"): Promise<ImportSummary> => {
       let baseSessions = sessions;
       let baseCats = categories;
+      let baseTasks = tasksRef.current;
       if (strategy === "replace") {
         await dbClear("sessions");
         await dbClear("categories");
+        await dbClear("tasks");
+        await dbClear("pomodoro");
+        await dbClear("growthEvents");
         baseSessions = [];
         baseCats = [];
+        baseTasks = [];
       }
       const seenIds = new Set(baseSessions.map((s) => s.id));
       const seenFp = new Set(baseSessions.map(sessionFingerprint));
@@ -635,30 +1821,197 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const allNewCats = [...newCats, ...seeded];
       if (allNewCats.length > 0) await dbPutAll("categories", allNewCats);
 
-      setSessions((prev) => [...newSessions, ...prev].sort((a, b) => b.startedAt - a.startedAt));
-      setCategories((prev) => [...prev, ...allNewCats]);
+      /* Tasks — merge by id, never duplicate or rewrite existing activity. */
+      const incomingTasks = (Array.isArray(payload.tasks) ? payload.tasks : [])
+        .map((raw) => sanitizeTask(raw))
+        .filter((t): t is Task => t !== null);
+      const existingTaskIds = new Set(baseTasks.map((t) => t.id));
+      const newTasks = incomingTasks.filter((t) => !existingTaskIds.has(t.id));
+      if (newTasks.length > 0) await dbPutAll("tasks", newTasks);
+      const allTasks = strategy === "replace" ? newTasks : [...baseTasks, ...newTasks];
+      tasksRef.current = allTasks;
+      setTasks(allTasks);
+
+      /* Garden — monotonic merge: progress and unlocks never decrease. */
+      let nextGarden = gardenRef.current;
+      if (payload.garden) {
+        const incoming = sanitizeGarden(payload.garden);
+        nextGarden = strategy === "replace" ? incoming : mergeGarden(gardenRef.current, incoming);
+      } else if (strategy === "replace") {
+        nextGarden = defaultGarden();
+      }
+      gardenRef.current = nextGarden;
+      setGarden(nextGarden);
+      await dbPut("garden", nextGarden);
+      if (nextGarden.growthEvents.length > 0) {
+        await dbPutAll("growthEvents", nextGarden.growthEvents);
+      }
+
+      if (strategy === "replace") {
+        if (payload.goalConfig) {
+          const nextGoal = normalizeGoalConfig(payload.goalConfig as Partial<GoalConfig>);
+          setGoalConfig(nextGoal);
+          await dbSetMeta("goalConfig", nextGoal);
+        }
+        if (payload.pomodoroConfig) {
+          const nextPomodoro = normalizePomodoroConfig(payload.pomodoroConfig as Partial<PomodoroConfig>);
+          setPomodoroConfig(nextPomodoro);
+          await dbSetMeta("pomodoroConfig", nextPomodoro);
+        }
+        setPomodoroLogs([]);
+        setPomodoroReady(null);
+      }
+
+      if (strategy === "replace") {
+        const now = Date.now();
+        const sorted = [...newSessions].sort((a, b) => b.startedAt - a.startedAt);
+        sessionsRef.current = sorted;
+        categoriesRef.current = allNewCats;
+        pomodoroLogsRef.current = [];
+        setSessions(sorted);
+        setCategories(allNewCats);
+
+        /* Replace import is an authoritative reset: newer records from the
+           cloud (e.g. on another device) must not resurrect old data. */
+        resetAtRef.current = now;
+        await dbSetMeta("syncResetAt", now);
+        const freshTomb = emptyTombstones();
+        tombstonesRef.current = freshTomb;
+        setTombstones(freshTomb);
+        await dbSetMeta("syncTombstones", freshTomb);
+
+        const nextGoal = payload.goalConfig
+          ? normalizeGoalConfig(payload.goalConfig as Partial<GoalConfig>)
+          : DEFAULT_GOAL_CONFIG;
+        goalConfigRef.current = nextGoal;
+        goalConfigAtRef.current = now;
+        setGoalConfig(nextGoal);
+        await dbSetMeta("goalConfig", nextGoal);
+        await dbSetMeta("goalConfigAt", now);
+
+        const nextPomodoro = payload.pomodoroConfig
+          ? normalizePomodoroConfig(payload.pomodoroConfig as Partial<PomodoroConfig>)
+          : DEFAULT_POMODORO_CONFIG;
+        pomodoroConfigRef.current = nextPomodoro;
+        pomodoroConfigAtRef.current = now;
+        setPomodoroConfig(nextPomodoro);
+        await dbSetMeta("pomodoroConfig", nextPomodoro);
+        await dbSetMeta("pomodoroConfigAt", now);
+
+        if (syncAvailable) {
+          window.setTimeout(() => {
+            void performSyncRef.current({ force: true });
+          }, 50);
+        }
+      } else {
+        const mergedSessions = [...newSessions, ...sessions].sort((a, b) => b.startedAt - a.startedAt);
+        const mergedCats = [...categories, ...allNewCats];
+        sessionsRef.current = mergedSessions;
+        categoriesRef.current = mergedCats;
+        setSessions(mergedSessions);
+        setCategories(mergedCats);
+
+        /* Restore any imported ids that were previously deleted (tombstoned). */
+        const prevT = tombstonesRef.current;
+        const nextT: SyncTombstones = {
+          sessions: { ...prevT.sessions },
+          tasks: { ...prevT.tasks },
+          categories: { ...prevT.categories },
+          plants: { ...prevT.plants },
+        };
+        let tombChanged = false;
+        for (const s of newSessions) {
+          if (nextT.sessions[s.id] !== undefined) {
+            delete nextT.sessions[s.id];
+            tombChanged = true;
+          }
+        }
+        for (const t of newTasks) {
+          if (nextT.tasks[t.id] !== undefined) {
+            delete nextT.tasks[t.id];
+            tombChanged = true;
+          }
+        }
+        for (const c of newCats) {
+          if (c.isCustom && nextT.categories[c.id] !== undefined) {
+            delete nextT.categories[c.id];
+            tombChanged = true;
+          }
+        }
+        if (tombChanged) {
+          tombstonesRef.current = nextT;
+          setTombstones(nextT);
+          await dbSetMeta("syncTombstones", nextT);
+        }
+      }
       return {
         added: newSessions.length,
         skipped: payload.sessions.length - newSessions.length,
         catsAdded: allNewCats.length,
+        tasksAdded: newTasks.length,
+        plantsAdded: nextGarden.plants.length,
       };
     },
-    [sessions, categories],
+    [sessions, categories, syncAvailable],
   );
 
   const clearAll = useCallback(async () => {
     await dbClear("sessions");
     await dbClear("categories");
+    await dbClear("tasks");
+    await dbClear("pomodoro");
+    await dbClear("growthEvents");
     await dbDeleteMeta("activeTimer");
+    await dbDeleteMeta("goalConfig");
+    await dbDeleteMeta("pomodoroConfig");
+    await dbDeleteMeta("streakRecord");
     const seeded = seedCategories();
     await dbPutAll("categories", seeded);
+    const freshGarden = defaultGarden();
+    await dbPut("garden", freshGarden);
+    const now = Date.now();
+
+    sessionsRef.current = [];
+    categoriesRef.current = seeded;
+    pomodoroLogsRef.current = [];
+    goalConfigRef.current = DEFAULT_GOAL_CONFIG;
+    pomodoroConfigRef.current = DEFAULT_POMODORO_CONFIG;
+    streakRef.current = null;
+    tasksRef.current = [];
+    gardenRef.current = freshGarden;
+    timerRef.current = null;
+
+    /* Authoritative reset marker so other devices also clear on next sync. */
+    resetAtRef.current = now;
+    await dbSetMeta("syncResetAt", now);
+    const freshTomb = emptyTombstones();
+    tombstonesRef.current = freshTomb;
+    setTombstones(freshTomb);
+    await dbSetMeta("syncTombstones", freshTomb);
+    goalConfigAtRef.current = now;
+    pomodoroConfigAtRef.current = now;
+    await dbSetMeta("goalConfigAt", now);
+    await dbSetMeta("pomodoroConfigAt", now);
+
     setSessions([]);
     setCategories(seeded);
+    setTasks([]);
+    setGarden(freshGarden);
+    setPomodoroLogs([]);
+    setPomodoroReady(null);
+    setGoalConfig(DEFAULT_GOAL_CONFIG);
+    setPomodoroConfig(DEFAULT_POMODORO_CONFIG);
+    setStreakRecord(null);
     setActiveTimer(null);
-    timerRef.current = null;
     setTimesUp(null);
     toast("success", "All data cleared. Fresh start.");
-  }, [toast]);
+
+    if (syncAvailable) {
+      window.setTimeout(() => {
+        void performSyncRef.current({ force: true });
+      }, 50);
+    }
+  }, [syncAvailable, toast]);
 
   /* -------------------- warn before closing with a live timer -------------- */
   useEffect(() => {
@@ -698,12 +2051,57 @@ export function AppProvider({ children }: { children: ReactNode }) {
       deleteCategory,
       importData,
       clearAll,
+      goalConfig,
+      goalTimeline,
+      updateGoalConfig,
+      streakRecord,
+      tasks,
+      createTask,
+      updateTask,
+      deleteTask,
+      setTaskStatus,
+      toggleSubtask,
+      addSubtask,
+      editSubtask,
+      deleteSubtask,
+      moveSubtask,
+      startTask,
+      garden,
+      growthEvents: garden.growthEvents,
+      growthBlocked: goalTimeline.growthBlocked,
+      earnedCredits: goalTimeline.creditsEarned,
+      goalLock,
+      plant,
+      removePlant,
+      movePlant,
+      updateGardenSettings,
+      pomodoroConfig,
+      updatePomodoroConfig,
+      pomodoroLogs,
+      pomodoroReady,
+      pomodoroStatsToday,
+      startPomodoro,
+      startReadyPomodoroPhase,
+      dismissPomodoroReady,
+      syncAvailable,
+      syncStatus,
+      syncNow,
+      guestLocal,
+      moveGuestDataIntoAccount,
+      dismissGuestLocal,
     }),
     [
       ready, sessions, categories, activeTimer, timesUp, settings, themeDark,
       updateSettings, toasts, toast, dismissToast, startTimer, continueSession,
       pauseTimer, resumeTimer, recordLap, stopAndSave, cancelTimer, updateSession,
       deleteSession, addCategory, deleteCategory, importData, clearAll,
+      goalConfig, goalTimeline, updateGoalConfig, streakRecord,
+      tasks, createTask, updateTask, deleteTask, setTaskStatus, toggleSubtask,
+      addSubtask, editSubtask, deleteSubtask, moveSubtask, startTask,
+      garden, goalLock, plant, removePlant, movePlant, updateGardenSettings,
+      pomodoroConfig, updatePomodoroConfig, pomodoroLogs, pomodoroReady,
+      pomodoroStatsToday, startPomodoro, startReadyPomodoroPhase, dismissPomodoroReady,
+      syncAvailable, syncStatus, syncNow, guestLocal, moveGuestDataIntoAccount, dismissGuestLocal,
     ],
   );
 

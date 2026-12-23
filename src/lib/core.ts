@@ -1,5 +1,5 @@
 /* ---------------------------------------------------------------------------
-   Tempo — core domain: types, exact timestamp math, formatting, backup/CSV.
+   MyTimer — core domain: types, exact timestamp math, formatting, backup/CSV.
    All durations are derived from Date.now() timestamps — never from counters.
 --------------------------------------------------------------------------- */
 
@@ -36,6 +36,14 @@ export interface Session {
   laps?: Lap[]; // subdivisions of `duration` — never extra time
   segments?: Segment[]; // start/pause periods — for backward compat, treat as single segment if missing
   createdAt: number;
+  /** Optional link to a Task Manager task. Additive & backward compatible. */
+  taskId?: string;
+  /** True when this session was produced by a Pomodoro focus phase. */
+  pomodoro?: boolean;
+  /** Phase marker for forward compatibility (focus sessions only are saved). */
+  pomodoroPhase?: "focus";
+  /** Last local edit time (epoch ms) — used by cloud sync conflict resolution. */
+  updatedAt?: number;
 }
 
 /** Laps for a session; old sessions saved before laps existed safely resolve to []. */
@@ -64,6 +72,13 @@ export interface Category {
   createdAt: number;
 }
 
+export interface PomodoroPhaseMeta {
+  phase: "focus" | "short" | "long";
+  /** 1-based focus cycle inside the current set. */
+  cycle: number;
+  taskId?: string;
+}
+
 export interface ActiveTimer {
   mode: Mode;
   category: string;
@@ -78,12 +93,18 @@ export interface ActiveTimer {
   status: TimerStatus;
   laps: Lap[]; // recorded this session; persisted on every change so refresh never loses them
   continuesSessionId?: string; // if set, Stop&Save updates this existing session instead of creating a new one
+  /** Additive: set when the timer is driven by the Pomodoro engine. */
+  pomodoro?: PomodoroPhaseMeta;
+  /** Additive: task this timer is focused on. */
+  taskId?: string;
 }
 
 export interface Settings {
   theme: "light" | "dark" | "system";
   defaultTimerType: TimerType;
   defaultMode: Mode;
+  /** Master switch for the completion chime (countdown + Pomodoro). */
+  timerSound: boolean;
 }
 
 export const SETTINGS_KEY = "tempo.settings.v1";
@@ -93,6 +114,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: "system",
   defaultTimerType: "stopwatch",
   defaultMode: "study",
+  timerSound: true,
 };
 
 export const MODE_LABEL: Record<Mode, string> = { study: "Study", other: "Other" };
@@ -219,6 +241,49 @@ export function startOfMonth(ts: number): number {
   d.setHours(0, 0, 0, 0);
   return d.getTime();
 }
+/** Local midnight of the next calendar day (DST-safe). */
+export function nextDayStart(ts: number): number {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+/** Add whole calendar days in local time (DST-safe). */
+export function addDays(ts: number, days: number): number {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + days);
+  return d.getTime();
+}
+/** Start-of-day for a YYYY-MM-DD key produced by dayKey(). */
+export function dayStartFromKey(key: string): number {
+  const [y, m, d] = key.split("-").map(Number);
+  const date = new Date(y, (m ?? 1) - 1, d ?? 1, 0, 0, 0, 0);
+  return date.getTime();
+}
+/** 10h 40m — compact hours + minutes (used by goal displays). */
+export function fmtHM(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) ms = 0;
+  const totalMin = Math.round(ms / 60_000);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h > 0 && m > 0) return `${h}h ${m}m`;
+  if (h > 0) return `${h}h`;
+  return `${m}m`;
+}
+/** "HH:MM" (24h) → ms. Returns null on invalid input. */
+export function parseHM(value: string): number | null {
+  const match = /^(\d{1,2}):(\d{1,2})$/.exec(value.trim());
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h > 23 || m > 59) return null;
+  return (h * 60 + m) * 60_000;
+}
+export function msToHMInput(ms: number): string {
+  const totalMin = Math.max(0, Math.round(ms / 60_000));
+  return `${pad2(Math.floor(totalMin / 60))}:${pad2(totalMin % 60)}`;
+}
 export const isToday = (ts: number, now: number): boolean => dayKey(ts) === dayKey(now);
 export const isYesterday = (ts: number, now: number): boolean =>
   dayKey(ts) === dayKey(now - 86_400_000);
@@ -344,6 +409,12 @@ export interface BackupPayload {
   sessions: Session[];
   categories: Category[];
   settings?: Partial<Settings>;
+  /** Additive platform data — sanitized by the feature modules on import. */
+  tasks?: unknown[];
+  garden?: unknown;
+  goalConfig?: unknown;
+  pomodoroConfig?: unknown;
+  growthEvents?: unknown[];
 }
 
 /** Parse + sanitize an imported backup. Throws with a readable message. */
@@ -356,7 +427,7 @@ export function parseBackup(text: string): BackupPayload {
   }
   const obj = raw as Partial<BackupPayload>;
   if (!obj || !Array.isArray(obj.sessions) || !Array.isArray(obj.categories)) {
-    throw new Error("This doesn't look like a Tempo backup file.");
+    throw new Error("This doesn't look like a MyTimer backup file.");
   }
   const now = Date.now();
   const sessions: Session[] = [];
@@ -408,6 +479,8 @@ export function parseBackup(text: string): BackupPayload {
       duration,
       pausedMs,
       ...(laps.length > 0 ? { laps } : {}),
+      ...(typeof r.taskId === "string" && r.taskId ? { taskId: r.taskId } : {}),
+      ...(r.pomodoro === true ? { pomodoro: true, pomodoroPhase: "focus" as const } : {}),
       createdAt: Number.isFinite(Number(r.createdAt)) ? Number(r.createdAt) : now,
     });
   }
@@ -430,7 +503,18 @@ export function parseBackup(text: string): BackupPayload {
       createdAt: Number.isFinite(Number(c.createdAt)) ? Number(c.createdAt) : now,
     });
   }
-  return { sessions, categories, app: obj.app, version: obj.version, exportedAt: obj.exportedAt };
+  return {
+    sessions,
+    categories,
+    app: obj.app,
+    version: obj.version,
+    exportedAt: obj.exportedAt,
+    ...(Array.isArray(obj.tasks) ? { tasks: obj.tasks } : {}),
+    ...(obj.garden && typeof obj.garden === "object" ? { garden: obj.garden } : {}),
+    ...(obj.goalConfig && typeof obj.goalConfig === "object" ? { goalConfig: obj.goalConfig } : {}),
+    ...(obj.pomodoroConfig && typeof obj.pomodoroConfig === "object" ? { pomodoroConfig: obj.pomodoroConfig } : {}),
+    ...(Array.isArray(obj.growthEvents) ? { growthEvents: obj.growthEvents } : {}),
+  };
 }
 
 export const sessionFingerprint = (s: Session): string =>

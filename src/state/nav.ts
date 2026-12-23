@@ -1,9 +1,17 @@
 import { createContext, useContext } from "react";
 
-export type View = "timer" | "dashboard" | "history" | "stats" | "heatmap" | "settings";
+export type View =
+  | "dashboard"
+  | "timer"
+  | "tasks"
+  | "garden"
+  | "stats"
+  | "history"
+  | "heatmap"
+  | "settings";
 
 export const NavContext = createContext<{ view: View; go: (v: View) => void }>({
-  view: "timer",
+  view: "dashboard",
   go: () => {},
 });
 

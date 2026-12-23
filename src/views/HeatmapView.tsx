@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import { useApp, useNow } from "../state/AppContext";
 import { useNav } from "../state/nav";
 import { Btn, EmptyState, I, Modal } from "../components/ui";
+import { StatusBadge } from "../components/goal";
+import { fmtGoalDuration } from "../lib/goals";
 import {
   dayKey,
   fmtDate,
@@ -355,6 +357,9 @@ export function HeatmapView() {
           <h1 className="font-display font-bold text-[22px] tracking-tight leading-none">Activity Heatmap</h1>
           <p className="text-[13px] text-mut mt-1.5">See where your time went, day by day.</p>
         </div>
+        <Btn variant="outline" size="sm" icon="grid" onClick={() => nav.go("dashboard")}>
+          Back to dashboard
+        </Btn>
       </header>
 
       {/* Year selector */}
@@ -839,6 +844,7 @@ function DailySummaryModal({
   themeDark: boolean;
 }) {
   const sortedContributions = [...day.contributions].sort((a, b) => a.session.startedAt - b.session.startedAt);
+  const goal = useApp().goalTimeline.byKey.get(day.key);
   const longest = sortedContributions.reduce<{ contrib: DayContribution; activeMs: number } | null>(
     (best, contrib) => (best == null || contrib.activeMs > best.activeMs ? { contrib, activeMs: contrib.activeMs } : best),
     null,
@@ -852,6 +858,24 @@ function DailySummaryModal({
   return (
     <Modal open onClose={onClose} title={fmtDateLong(day.date)} wide>
       <div className="space-y-5">
+        {goal && (
+          <div className="flex items-center justify-between gap-3 flex-wrap rounded-lg border border-line bg-surface/70 px-3.5 py-2.5">
+            <div className="min-w-0">
+              <p className="tick-label">Goal status</p>
+              <p className="text-[12.5px] text-mut mt-0.5">
+                {fmtGoalDuration(goal.studyMs)} studied
+                {goal.isRest
+                  ? " · rest day"
+                  : goal.isFree
+                    ? " · weekly target already met"
+                    : goal.requiredMs > 0
+                      ? ` · ${fmtGoalDuration(goal.requiredMs)} required`
+                      : ""}
+              </p>
+            </div>
+            <StatusBadge status={goal.status} />
+          </div>
+        )}
         {/* Summary stats */}
         <div className="grid grid-cols-2 gap-3">
           <div className="rounded-lg bg-raise/50 p-3">

@@ -49,3 +49,7 @@ node_modules/
 dist/
 build/
 *.log
+# Protect all environment files
+.env
+.env.*
+!.env.example

@@ -1,264 +1,181 @@
-# Tempo - Supabase Sync Setup Guide
+# MyTimer — Supabase Cloud Sync Setup & Security Guide
 
-This guide explains how to set up cloud synchronization for Tempo using Supabase.
+MyTimer is **local-first**. Everything works offline with no account. Cloud backup & sync
+is optional and only turns on when Supabase is configured *and* the user signs in — from
+the **Account** button in the sidebar / mobile header, or **Settings → Cloud Sync**.
 
-## Overview
+You can connect Supabase in either of two ways:
 
-Tempo now supports secure cloud synchronization across devices using Supabase. Your data is encrypted and synced in real-time, allowing you to access your time tracking data from any device.
+- **In-app quick connect** (no rebuild): click **Sign in** in the sidebar, paste the
+  Project URL + anon public key, press **Connect & enable login**. The connection is
+  stored in that browser's `localStorage` (`tempo.supabase.config.v1`); the key is
+  validated (URL shape, rejects `service_role` / `sb_secret_` keys). Use **Disconnect
+  this Supabase project from this browser** on the sign-in form to remove it.
+- **Environment variables** (recommended for Vercel): set `VITE_SUPABASE_URL` and
+  `VITE_SUPABASE_ANON_KEY`; env vars take precedence over any in-app connection.
 
-## Features
+## 1. What you need
 
-- ✅ **Secure Authentication**: Email/password login with persistent sessions
-- ✅ **Row Level Security**: Each user can only access their own data
-- ✅ **Real-time Sync**: Changes sync automatically across devices
-- ✅ **Offline Support**: Works offline, syncs when connection returns
-- ✅ **Conflict Resolution**: Uses timestamps to resolve conflicts
-- ✅ **No Data Loss**: Local data is preserved during sync
+- A Supabase project (free tier is enough).
+- The project's **Project URL** and **anon public** key (Project Settings → API).
+- Never use the `service_role` / secret key in the frontend. Anything named `VITE_*` is
+  bundled into the browser code.
 
-## Setup Instructions
+## 2. Configure the connection
 
-### 1. Create a Supabase Project
-
-1. Go to [supabase.com](https://supabase.com) and sign in
-2. Click "New Project"
-3. Fill in project details:
-   - **Name**: `tempo-tracker` (or any name you prefer)
-   - **Database Password**: Choose a strong password (save this!)
-   - **Region**: Choose closest to you
-4. Click "Create new project"
-5. Wait for the project to be provisioned (takes ~2 minutes)
-
-### 2. Get Your API Keys
-
-1. In your Supabase dashboard, go to **Project Settings** → **API**
-2. Copy these values:
-   - **Project URL**: `https://your-project.supabase.co`
-   - **anon public key**: A long string starting with `eyJ...`
-
-⚠️ **IMPORTANT**: Never use the `service_role` key in the frontend! Only use the `anon` key.
-
-### 3. Configure Environment Variables
-
-1. In your project root, create a `.env` file:
+Local development — create `.env.local` (already git-ignored):
 
 ```bash
 VITE_SUPABASE_URL=https://your-project.supabase.co
-VITE_SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+VITE_SUPABASE_ANON_KEY=your-anon-public-key
 ```
 
-2. Replace the values with your actual Project URL and anon key
+Vercel — Project → Settings → Environment Variables → add the same two variables for
+Production (and Preview if wanted), then redeploy. Leave them unset to keep the app in
+local-only mode.
 
-3. The `.env` file is already in `.gitignore` and will not be committed
+If the values are missing, placeholders, or malformed, the app silently stays in
+local-only mode.
 
-### 4. Run Database Migrations
+## 3. Run the database migrations (in order)
 
-1. In your Supabase dashboard, go to **SQL Editor**
-2. Click "New Query"
-3. Copy the contents of `supabase/migrations/001_initial_schema.sql`
-4. Paste it into the SQL editor
-5. Click "Run" (or press Ctrl+Enter)
+Open **Supabase Dashboard → SQL Editor → New query**.
 
-This creates:
-- `profiles` table (user profiles)
-- `categories` table (study/other categories)
-- `sessions` table (time tracking sessions)
-- `segments` table (for continued sessions)
-- `laps` table (lap/split data)
-- Row Level Security policies
-- Automatic profile creation on signup
-- Updated_at triggers
+- **Fresh project:** paste the entire `supabase/setup.sql` (migrations 001 → 002 → 003
+  combined) and press **Run**.
+- **Or run them one by one:**
 
-### 5. Verify RLS Policies
+1. `supabase/migrations/001_initial_schema.sql` — base tables, RLS policies, triggers.
+2. `supabase/migrations/002_study_platform.sql` — tasks, garden, pomodoro logs, growth
+   events, settings tables.
+3. `supabase/migrations/003_security_hardening.sql` — security hardening + the
+   `cloud_snapshots` table used by sync.
 
-After running the migration, verify that RLS is enabled:
+The migrations are additive; they never drop or rewrite existing user rows.
 
-1. Go to **Authentication** → **Policies**
-2. You should see policies for each table
-3. Each policy should reference `auth.uid()`
+> If you already ran 001/002 before, you only need to run 003. Do **not** re-run anything
+> you are unsure about on a database with real data without taking a backup first
+> (Supabase Dashboard → Database → Backups, or Settings → Export in the app).
 
-### 6. Test the Setup
+## 4. Authentication settings
 
-1. Start the development server: `npm run dev`
-2. Open the app in your browser
-3. You should see the login screen
-4. Click "Register" and create an account
-5. After registration, you'll be logged in automatically
-6. Create some sessions
-7. Open the app in another browser/device
-8. Log in with the same account
-9. Your data should sync automatically
+In **Authentication → URL Configuration**:
 
-## Security Notes
+- **Site URL**: your production URL (e.g. `https://your-app.vercel.app`).
+- **Redirect URLs**: add your production URL and `http://localhost:5173` (or your dev
+  port) so email-confirmation and password-reset links return to the app.
 
-### What's Secure
+Email confirmation is optional. If "Confirm email" is enabled, registration shows a
+"check your inbox" message and the user signs in after confirming. Password reset works
+from the sign-in form ("Forgot password?"); the reset link opens the app and shows a
+"Choose a new password" form.
 
-✅ **anon key in frontend**: This is safe - it's designed for client-side use
-✅ **Row Level Security**: Each user can only access their own data
-✅ **Environment variables**: Secrets are not committed to git
-✅ **HTTPS only**: Supabase enforces HTTPS in production
+## 5. How sync works
 
-### What's NOT Secure
+- Each signed-in user has **one private JSONB snapshot** in `public.cloud_snapshots`
+  (`user_id` primary key, `data`, `revision`, `client_updated_at`, timestamps).
+- The snapshot contains: sessions, tasks, custom categories, garden (plants, credits,
+  growth events, settings), goal config, Pomodoro config, Pomodoro logs, best streak
+  record, and tombstones for deletions.
+- Sync runs:
+  - right after sign-in / app load,
+  - ~1.5 s after local data changes (debounced),
+  - when the browser comes back online or the tab becomes visible,
+  - when the user presses **Sync now**,
+  - once before signing out.
+- **Merge rules** (deterministic, client-side, covered by unit tests):
+  - Sessions, tasks: union by id; newest `updatedAt` (fallback `createdAt`) wins.
+  - Custom categories: deduplicated by `mode:name`, newest wins. Built-in categories are
+    local to each device.
+  - Garden: monotonic merge — credits, growth and unlocked species never go backwards;
+    plant tombstones remove deleted plants.
+  - Goal config / Pomodoro config: last writer wins (timestamped).
+  - Pomodoro logs: append-only union.
+  - Streak record: highest streak wins.
+  - Deletions: tombstones (`sessions`, `tasks`, `categories`, `plants` maps of
+    id → deleted-at ms) propagate deletes to other devices; a newer edit beats an older
+    tombstone.
+  - Clear all / replace import: writes a `resetAt` epoch; older records are discarded on
+    merge so other devices also clear.
+- **Optimistic concurrency**: updates include `.eq("revision", remoteRevision)` and bump
+  the revision. If another device wrote first, the update matches 0 rows; the client
+  re-pulls, re-merges and retries (up to 4 attempts). Insert collisions (`23505`) are
+  retried the same way.
+- **Size limit**: 6 MB serialized snapshot on the client; the database also enforces
+  `pg_column_size(data) <= 8 MB`.
 
-❌ **service_role key**: Never put this in frontend code
-❌ **Hardcoded credentials**: Always use environment variables
-❌ **Committing .env**: It's in .gitignore for a reason
+## 6. Security model
 
-## Data Flow
+| Layer | Protection |
+| --- | --- |
+| Transport | HTTPS (Supabase enforces TLS; Vercel serves HSTS + CSP) |
+| Auth | Supabase Auth email/password; sessions stored by supabase-js; PKCE flow |
+| Row access | Row Level Security on every table, `auth.uid() = user_id` (or `id` for profiles); `FORCE ROW LEVEL SECURITY` enabled |
+| Table grants | `anon` has all table privileges revoked; `authenticated` gets only what RLS allows |
+| Policies | Separate SELECT / INSERT / UPDATE / DELETE policies; UPDATE policies carry explicit `WITH CHECK` ownership |
+| Client queries | Every `cloud_snapshots` query filters by `.eq("user_id", userId)` as defence in depth |
+| Snapshot input | Cloud JSON is sanitized/validated before merging (unknown fields dropped, bad records ignored) |
+| Legacy RPC | `public.upsert_session` (SECURITY DEFINER, trusted caller-supplied `p_user_id`) is dropped in 003 |
+| Trigger functions | `handle_new_user`, `handle_updated_at`, `guard_garden_monotonic` use `SET search_path = ''`; EXECUTE revoked from PUBLIC / anon / authenticated |
+| Service worker | Only caches same-origin static assets; never intercepts Supabase or other cross-origin requests |
+| Local isolation | Each account has its own IndexedDB database (`tempo-tracker-u-<id>`); guest data uses `tempo-tracker`; user DB is deleted on sign-out after a final sync |
+| Frontend deploy headers | `vercel.json`: CSP (self + `*.supabase.co` + Google Fonts), HSTS, nosniff, Referrer-Policy, Permissions-Policy, frame-ancestors `none` |
 
-```
-┌─────────────┐
-│   Browser   │
-│  (IndexedDB)│
-└──────┬──────┘
-       │
-       │ Sync
-       ▼
-┌─────────────┐
-│  Supabase   │
-│   (Cloud)   │
-└──────┬──────┘
-       │
-       │ Sync
-       ▼
-┌─────────────┐
-│  Other      │
-│  Device     │
-└─────────────┘
-```
+### What is *not* protected / limits to know
 
-1. **Local-first**: All operations happen on IndexedDB first
-2. **Background sync**: Changes are synced to Supabase in the background
-3. **Conflict resolution**: Uses `updated_at` timestamps
-4. **Offline support**: Works without internet, syncs when reconnected
+- This is **not end-to-end encryption**. Data is readable by the project owner in the
+  Supabase dashboard and by anyone with access to the account session. Use the JSON export
+  for a local backup.
+- The anon key is public by design. Security rests on RLS and on keeping the
+  `service_role` key out of the frontend.
+- Local data in the browser is not encrypted at rest.
+- If email confirmation is disabled, anyone can register with any email address.
+- The `003` migration drops `upsert_session`. The current app does not use the normalized
+  `sessions`/`categories`/`tasks`/... tables for sync; they remain for compatibility and
+  are still protected by RLS.
 
-## Troubleshooting
+## 7. Local data & accounts
 
-### "Sync Not Configured" Error
+- Guest (signed out): IndexedDB database `tempo-tracker` — existing local data stays here.
+- Signed in: `tempo-tracker-u-<user id>` — created empty, then synced from the cloud.
+- If the account is empty and guest data exists, Settings shows **"Local data found on
+  this device"** with **Move into my account** (copy → verify → clear guest → reload) or
+  **Keep separate**.
+- Sign out: the app attempts a final sync. If it fails, a dialog lets you stay signed in
+  or sign out anyway (discarding unsynced local changes). On success the account's local
+  database is removed from the device.
+- Clearing all data or importing with "replace" writes an authoritative `resetAt` so the
+  reset propagates instead of being resurrected by old cloud records.
 
-**Problem**: You see "Sync Not Configured" on the login screen
+## 8. Troubleshooting
 
-**Solution**: 
-- Make sure you created the `.env` file
-- Verify `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are set
-- Restart the development server after creating `.env`
+| Message / symptom | Likely cause / fix |
+| --- | --- |
+| Cloud Sync / Account dialog shows the quick-connect form ("Sign in & save your progress to the cloud") | No `VITE_SUPABASE_*` env vars — either paste URL + anon key there (no rebuild) or set `.env.local` / Vercel env vars (restart dev server / redeploy) |
+| "That is a secret / service_role key" | You pasted a secret key — use the **anon public** (publishable) key from Project Settings → API |
+| "Cloud database isn't set up yet — run the SQL migrations" | Migration 003 not applied (missing `cloud_snapshots`) |
+| "Cloud rejected the request (permission denied)" | RLS/grants issue — re-run 003, make sure you are signed in |
+| "Couldn't reach the cloud" | Offline or blocked network; local data is safe, sync retries when online |
+| "Your session expired — please sign in again" | Sign out and sign in again |
+| "Your backup is too large to sync" | Snapshot exceeds 6 MB — export JSON and trim old data |
+| Confirmation / reset email link opens wrong page | Add the app URL to Supabase Authentication → URL Configuration → Redirect URLs |
+| CSP error in browser console after deploy | Check that `vercel.json` CSP includes your Supabase project origin (it allows all `https://*.supabase.co`; a custom Supabase domain needs to be added to `connect-src` in `vercel.json`) |
 
-### Authentication Errors
+## 9. Manual verification checklist (after configuring)
 
-**Problem**: Login fails with "Invalid login credentials"
-
-**Solution**:
-- Check if email confirmation is required in Supabase
-- Go to **Authentication** → **Providers** → **Email**
-- Disable "Confirm email" for testing (enable for production)
-
-### Data Not Syncing
-
-**Problem**: Data doesn't appear on other devices
-
-**Solution**:
-- Check browser console for sync errors
-- Verify RLS policies are enabled
-- Check that you're logged in with the same account
-- Try manual sync from Settings
-
-### RLS Policy Errors
-
-**Problem**: "new row violates row-level security policy"
-
-**Solution**:
-- Verify the migration ran successfully
-- Check that `user_id` is being set correctly
-- Ensure you're logged in (check `auth.uid()`)
-
-## Migration Guide
-
-### From Local-Only to Cloud Sync
-
-If you have existing local data:
-
-1. **Before enabling sync**: Export your data (Settings → Export)
-2. **Enable sync**: Set up Supabase as described above
-3. **First login**: The app will create your cloud account
-4. **Manual sync**: Go to Settings → Sync → "Sync Now"
-5. **Verify**: Check that your data appears in Supabase dashboard
-
-### Conflict Resolution
-
-When the same session is edited on multiple devices:
-
-1. Each edit updates the `updated_at` timestamp
-2. During sync, the newer version wins
-3. No data is lost - older versions are kept in history
-
-## Performance Tips
-
-### Large Datasets
-
-If you have thousands of sessions:
-
-1. **Index optimization**: The migration includes indexes on `user_id` and `started_at`
-2. **Pagination**: The app loads data in chunks
-3. **Selective sync**: Only changed data is synced
-
-### Reducing Sync Frequency
-
-By default, sync happens:
-- On app start
-- When data changes
-- Every 30 seconds (if changes pending)
-
-To reduce frequency, modify `SYNC_INTERVAL_MS` in `src/lib/sync.ts`
-
-## Backup and Export
-
-### Automatic Backups
-
-Supabase provides automatic daily backups:
-- Go to **Database** → **Backups**
-- Point-in-time recovery available
-- Backups retained for 7 days (free tier)
-
-### Manual Export
-
-1. Go to Settings → Data → Export
-2. Choose JSON format
-3. Download the backup file
-4. Store it safely
-
-### Import
-
-1. Go to Settings → Data → Import
-2. Choose your backup file
-3. Select merge strategy:
-   - **Merge**: Add new data, skip duplicates
-   - **Replace**: Delete all data, import fresh
-
-## Cost Considerations
-
-Supabase free tier includes:
-- 500 MB database
-- 1 GB file storage
-- 50,000 monthly active users
-- Unlimited API requests
-
-For most personal use cases, the free tier is sufficient.
-
-## Next Steps
-
-1. ✅ Set up Supabase project
-2. ✅ Configure environment variables
-3. ✅ Run database migrations
-4. ✅ Test authentication
-5. ✅ Verify sync works
-6. ✅ Enable email confirmation (for production)
-7. ✅ Set up custom domain (optional)
-
-## Support
-
-- Supabase Docs: https://supabase.com/docs
-- Supabase Discord: https://discord.supabase.com
-- Tempo Issues: https://github.com/your-repo/issues
-
----
-
-**Remember**: Your data is yours. Supabase is just the sync layer. You can always export and use Tempo offline.
+1. With no env vars and no in-app connection: app loads straight into the main UI; the
+   sidebar **Sign in** button and Settings → Cloud Sync show the quick-connect form; no
+   network requests to Supabase.
+2. After connecting (or with env vars set), signed out: app still loads straight into the
+   main UI (no login gate); the Account dialog / Settings → Cloud Sync shows the sign-in
+   form.
+3. Register → confirm email (if enabled) → sign in. Cloud snapshot is created.
+4. Create a session/task/plant on device A; wait ~2 s; open device B and sign in with the
+   same account → data appears.
+5. Delete a session on B; sync; sync on A → it disappears.
+6. Try reading another user's row with the anon key + your JWT (e.g. from the browser
+   console or REST): RLS returns no rows / permission denied.
+7. Sign out → account's local database is gone from IndexedDB (DevTools → Application);
+   guest database is untouched; signing in again restores from cloud.
+8. Deploy to Vercel → check response headers include CSP/HSTS; service worker does not
+   cache `*.supabase.co` requests.

@@ -1,6 +1,8 @@
-/* Tempo service worker — offline shell caching. No network calls leave the
-   device for app data; this only caches the app's own static files. */
-const CACHE = "tempo-cache-v1";
+/* MyTimer service worker — offline shell caching.
+   Only same-origin static app files are cached. Cross-origin requests
+   (Supabase auth/REST, Google Fonts) are never intercepted or stored, so
+   account data and tokens cannot leak into the shared HTTP cache. */
+const CACHE = "tempo-cache-v2";
 const CORE = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg"];
 
 self.addEventListener("install", (event) => {
@@ -25,16 +27,27 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
-  const url = new URL(req.url);
-  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+  /* Same-origin static assets only. Anything else (API, auth, fonts, CDNs)
+     goes straight to the network untouched. */
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/")) return;
 
   /* Navigations: network first (fresh app), cache fallback (offline). */
   if (req.mode === "navigate") {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put("./index.html", copy)).catch(() => {});
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((c) => c.put("./index.html", copy)).catch(() => {});
+          }
           return res;
         })
         .catch(() => caches.match("./index.html").then((hit) => hit || caches.match("./"))),
@@ -42,14 +55,14 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  /* Static assets & fonts: cache first, fill in the background. */
+  /* Same-origin static assets: cache first, fill in the background. */
   event.respondWith(
     caches.match(req).then(
       (hit) =>
         hit ||
         fetch(req)
           .then((res) => {
-            if (res && (res.ok || res.type === "opaque")) {
+            if (res && res.ok && res.type === "basic") {
               const copy = res.clone();
               caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
             }

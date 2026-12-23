@@ -1,6 +1,6 @@
 {
-  "name": "Tempo — Study & Activity Time Tracker",
-  "short_name": "Tempo",
+  "name": "MyTimer — Study & Activity Time Tracker",
+  "short_name": "MyTimer",
   "description": "Offline study & activity time tracker with stopwatch and countdown sessions, exact timestamps, history, statistics and a daily timeline.",
   "id": "tempo-tracker",
   "start_url": "./",

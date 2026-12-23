@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import { useApp } from "../state/AppContext";
 import { useNav } from "../state/nav";
 import { Btn, Confirm, EmptyState, Field, I, Modal } from "../components/ui";
+import { StatusBadge } from "../components/goal";
+import { fmtGoalDuration } from "../lib/goals";
 import {
   MODE_LABEL,
   clampInt,
@@ -41,7 +43,7 @@ const RANGE_CHIPS: Array<{ v: RangeFilter; label: string }> = [
 ];
 
 export function HistoryView() {
-  const { sessions, deleteSession, continueSession, activeTimer } = useApp();
+  const { sessions, deleteSession, continueSession, activeTimer, goalTimeline, tasks } = useApp();
   const nav = useNav();
   const [q, setQ] = useState("");
   const [modeF, setModeF] = useState<ModeFilter>("all");
@@ -112,6 +114,9 @@ export function HistoryView() {
           <h1 className="font-display font-bold text-[22px] tracking-tight leading-none">History</h1>
           <p className="text-[13px] text-mut mt-1.5">Every saved session, exact to the second.</p>
         </div>
+        <Btn variant="outline" size="sm" icon="heatmap" onClick={() => nav.go("heatmap")}>
+          Open heatmap
+        </Btn>
       </header>
 
       {/* toolbar */}
@@ -201,13 +206,33 @@ export function HistoryView() {
         <div className="space-y-6">
           {groups.map(([key, list]) => {
             const dayTotal = list.reduce((a, s) => a + s.duration, 0);
+            const goal = goalTimeline.byKey.get(key);
+            const linkedTask = (taskId?: string) => (taskId ? tasks.find((t) => t.id === taskId) : undefined);
             return (
               <section key={key} aria-label={fmtDateLong(list[0].startedAt)}>
-                <header className="flex items-baseline justify-between gap-3 px-1 mb-2">
-                  <h2 className="font-display font-bold text-[14.5px] tracking-tight">
-                    {fmtDateLong(list[0].startedAt)}
-                    {isToday(list[0].startedAt, Date.now()) && <span className="text-pine"> · today</span>}
-                  </h2>
+                <header className="flex items-center justify-between gap-3 px-1 mb-2 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="font-display font-bold text-[14.5px] tracking-tight">
+                      {fmtDateLong(list[0].startedAt)}
+                      {isToday(list[0].startedAt, Date.now()) && <span className="text-pine"> · today</span>}
+                    </h2>
+                    {goal && (
+                      <StatusBadge
+                        status={goal.status}
+                        label={
+                          goal.isRest
+                            ? "Rest day"
+                            : goal.isFree && goal.status === "complete"
+                              ? "Free-day credit"
+                              : goal.status === "pending"
+                                ? goal.studyMs > 0
+                                  ? `Partial · ${fmtGoalDuration(goal.studyMs)}`
+                                  : "Not studied yet"
+                                : `${goal.status[0].toUpperCase()}${goal.status.slice(1)} · ${fmtGoalDuration(goal.studyMs)}`
+                        }
+                      />
+                    )}
+                  </div>
                   <p className="font-mono text-[12px] text-mut tabular shrink-0">
                     {list.length} session{list.length === 1 ? "" : "s"} · {fmtDur(dayTotal)}
                   </p>
@@ -238,6 +263,18 @@ export function HistoryView() {
                               <I n={s.timerType === "countdown" ? "hourglass" : "timer"} className="h-3 w-3" />
                               {s.timerType === "countdown" ? "Countdown" : "Stopwatch"}
                             </span>
+                            {s.pomodoro && (
+                              <span className="text-[10px] font-bold uppercase tracking-[0.12em] rounded px-1.5 py-0.5 text-study bg-study/10 inline-flex items-center gap-1">
+                                <I n="hourglass" className="h-3 w-3" />
+                                Pomodoro
+                              </span>
+                            )}
+                            {s.taskId && linkedTask(s.taskId) && (
+                              <span className="text-[10px] font-bold uppercase tracking-[0.12em] rounded px-1.5 py-0.5 text-pine bg-pine/10 inline-flex items-center gap-1 max-w-[160px] truncate">
+                                <I n="tasks" className="h-3 w-3 shrink-0" />
+                                <span className="truncate normal-case tracking-normal">{linkedTask(s.taskId)!.title}</span>
+                              </span>
+                            )}
                           </div>
                           {(s.topic || s.task) && (
                             <p className="text-[13px] text-mut mt-0.5 truncate">
@@ -451,6 +488,7 @@ function EditSessionModal({ session, onClose }: { session: Session; onClose: () 
         startedAt,
         endedAt: startedAt + duration + session.pausedMs,
         duration,
+        ...(mode === "other" ? { taskId: undefined, pomodoro: undefined } : {}),
       });
       onClose();
     } catch {

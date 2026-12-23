@@ -15,7 +15,10 @@ export type IconName =
   | "play" | "pause" | "stop" | "rotate"
   | "plus" | "x" | "check" | "trash" | "pencil" | "search"
   | "download" | "upload" | "book" | "shapes" | "alert"
-  | "chevronDown" | "clock" | "hourglass" | "arrowRight" | "database" | "calendar" | "info" | "flag";
+  | "chevronDown" | "clock" | "hourglass" | "arrowRight" | "database" | "calendar" | "info" | "flag"
+  | "tasks" | "leaf" | "target" | "flame" | "trophy" | "up" | "down"
+  | "bell" | "sparkles" | "expand" | "shrink" | "eye" | "move"
+  | "lock" | "unlock";
 
 const STROKE_ICONS: Record<string, ReactNode> = {
   grid: (
@@ -172,6 +175,72 @@ const STROKE_ICONS: Record<string, ReactNode> = {
     <>
       <path d="M5.5 21.5v-17" />
       <path d="M5.5 5c4.4-2.4 9.1 2.4 13.5 0v8.6c-4.4 2.4-9.1-2.4-13.5 0" />
+    </>
+  ),
+  tasks: (
+    <>
+      <path d="M4 6.5l1.8 1.8L9 5M4 12l1.8 1.8L9 10.5M4 17.5l1.8 1.8L9 16" />
+      <path d="M12.5 6.5H20M12.5 12H20M12.5 17.5H20" />
+    </>
+  ),
+  leaf: (
+    <>
+      <path d="M5 19c0-8 5-13 14-14 1 9-4 14-12 14H5z" />
+      <path d="M5 19c2-5 5.5-8 10-10" />
+    </>
+  ),
+  target: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <circle cx="12" cy="12" r="4.8" />
+      <circle cx="12" cy="12" r="1" />
+    </>
+  ),
+  flame: (
+    <path d="M12 21c-4 0-6.5-2.6-6.5-6 0-2.6 1.6-4.4 3-6.2.6 1.4 1.4 2.2 2.3 2.4C10.4 7.6 12 4.6 14.6 3c-.2 2.7.8 4.5 2.2 6.3 1 1.3 1.7 2.9 1.7 5.2 0 3.7-2.7 6.5-6.5 6.5z" />
+  ),
+  trophy: (
+    <>
+      <path d="M7 4h10v5a5 5 0 0 1-10 0V4z" />
+      <path d="M7 6H4v1.5A3.5 3.5 0 0 0 7.5 11M17 6h3v1.5A3.5 3.5 0 0 1 16.5 11M12 14v4M8.5 21h7M10 18h4" />
+    </>
+  ),
+  up: <path d="M12 19V5M6 11l6-6 6 6" />,
+  down: <path d="M12 5v14M6 13l6 6 6-6" />,
+  bell: (
+    <>
+      <path d="M6 16.5V11a6 6 0 1 1 12 0v5.5l1.5 2H4.5l1.5-2z" />
+      <path d="M10 21h4" />
+    </>
+  ),
+  sparkles: (
+    <>
+      <path d="M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6L12 3z" />
+      <path d="M18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z" />
+      <path d="M5 14l.7 1.8 1.8.7-1.8.7L5 19l-.7-1.8-1.8-.7 1.8-.7L5 14z" />
+    </>
+  ),
+  expand: <path d="M9 4H4v5M15 4h5v5M20 15v5h-5M4 15v5h5" />,
+  shrink: <path d="M4 9h5V4M20 9h-5V4M15 20v-5h5M9 20v-5H4" />,
+  eye: (
+    <>
+      <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" />
+      <circle cx="12" cy="12" r="3" />
+    </>
+  ),
+  move: (
+    <path d="M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3" />
+  ),
+  lock: (
+    <>
+      <rect x="5" y="10.5" width="14" height="10" rx="2.2" />
+      <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3M12 14.5v2.5" />
+    </>
+  ),
+  unlock: (
+    <>
+      <rect x="5" y="10.5" width="14" height="10" rx="2.2" />
+      <path d="M8 10.5V7.5a4 4 0 0 1 7.5-2M12 14.5v2.5" />
     </>
   ),
 };

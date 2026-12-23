@@ -3,7 +3,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ---------------------------------------------------------------------------
-   Tempo design tokens — "field instrument" palette.
+   MyTimer design tokens — "field instrument" palette.
    Light: cool paper + pine ink. Dark: deep moss charcoal, layered not flat.
 --------------------------------------------------------------------------- */
 :root {

@@ -1,25 +1,34 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AppProvider, useApp, useNow } from "./state/AppContext";
 import { AuthProvider, useAuth } from "./state/AuthContext";
+import { setDbScope } from "./lib/db";
 import { NavContext, type View } from "./state/nav";
+import { AccountModalContext, useAccountModal } from "./state/account";
 import { I, Toasts, type IconName } from "./components/ui";
-import { AuthScreen } from "./components/AuthScreen";
+import { AuthPanel } from "./components/AuthScreen";
+import { AccountModal } from "./components/CloudAccount";
 import { TimerView } from "./views/TimerView";
 import { DashboardView } from "./views/DashboardView";
+import { TasksView } from "./views/TasksView";
+import { GardenView } from "./views/GardenView";
 import { HistoryView } from "./views/HistoryView";
 import { StatsView } from "./views/StatsView";
 import { HeatmapView } from "./views/HeatmapView";
 import { SettingsView } from "./views/SettingsView";
 import { VIEW_KEY, fmtClock, getElapsed } from "./lib/core";
 
-const NAV: Array<{ v: View; label: string; icon: IconName }> = [
-  { v: "timer", label: "Timer", icon: "timer" },
-  { v: "dashboard", label: "Dashboard", icon: "grid" },
-  { v: "history", label: "History", icon: "history" },
-  { v: "stats", label: "Statistics", icon: "chart" },
-  { v: "heatmap", label: "Heatmap", icon: "heatmap" },
-  { v: "settings", label: "Settings", icon: "sliders" },
+const NAV: Array<{ v: View; label: string; short: string; icon: IconName }> = [
+  { v: "dashboard", label: "Dashboard", short: "Home", icon: "grid" },
+  { v: "timer", label: "Timer", short: "Timer", icon: "timer" },
+  { v: "tasks", label: "Tasks", short: "Tasks", icon: "tasks" },
+  { v: "garden", label: "Garden", short: "Garden", icon: "leaf" },
+  { v: "stats", label: "Statistics", short: "Stats", icon: "chart" },
+  { v: "history", label: "History", short: "History", icon: "history" },
+  { v: "settings", label: "Settings", short: "Settings", icon: "sliders" },
 ];
+
+/* Heatmap stays reachable from Dashboard / Statistics / History. */
+const ALL_VIEWS: View[] = [...NAV.map((n) => n.v), "heatmap"];
 
 function Logo({ className = "h-9 w-9" }: { className?: string }) {
   return (
@@ -111,6 +120,55 @@ function useGoSafe() {
   return goFn;
 }
 
+/* Account / cloud-sync button shown in the sidebar and mobile header. */
+function AccountChip() {
+  const { openAccount } = useAccountModal();
+  const { user, isConfigured } = useAuth();
+  const { syncStatus } = useApp();
+  const signedIn = Boolean(user);
+
+  const title = signedIn ? user?.email || "Account" : "Sign in & save progress";
+  const sub = signedIn
+    ? syncStatus.error
+      ? "Sync issue · tap to fix"
+      : syncStatus.syncing
+        ? "Saving to cloud…"
+        : syncStatus.lastSyncAt
+          ? "Saved to cloud"
+          : "Waiting to sync…"
+    : isConfigured
+      ? "Save progress to your Supabase account"
+      : "Set up cloud backup & login";
+
+  return (
+    <button
+      type="button"
+      onClick={openAccount}
+      className="w-full card px-3 py-2.5 flex items-center gap-2.5 text-left hover:border-pine/50 transition-colors"
+      aria-label={signedIn ? `Account: ${title}. ${sub}` : `${title}. ${sub}`}
+    >
+      <span
+        className={`relative h-8 w-8 rounded-lg grid place-items-center shrink-0 ${
+          signedIn
+            ? syncStatus.error
+              ? "bg-danger/10 text-danger"
+              : "bg-pine/12 text-pine"
+            : "bg-raise text-mut"
+        }`}
+      >
+        <I n="database" className="h-4 w-4" />
+        {signedIn && !syncStatus.error && (
+          <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-pine border-2 border-surface" />
+        )}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-[12.5px] font-bold truncate">{signedIn ? title : "Sign in"}</span>
+        <span className="block text-[10.5px] text-mut truncate">{sub}</span>
+      </span>
+    </button>
+  );
+}
+
 function Sidebar({ view, go }: { view: View; go: (v: View) => void }) {
   const { activeTimer } = useApp();
   const hasActiveTimer = activeTimer !== null;
@@ -120,7 +178,7 @@ function Sidebar({ view, go }: { view: View; go: (v: View) => void }) {
       <div className="h-16 px-5 flex items-center gap-2.5 border-b border-line shrink-0">
         <Logo />
         <div>
-          <p className="font-display font-extrabold text-[17px] leading-none tracking-tight">Tempo</p>
+          <p className="font-display font-extrabold text-[17px] leading-none tracking-tight">MyTimer</p>
           <p className="text-[9.5px] font-bold uppercase tracking-[0.22em] text-mut mt-1">Time tracker</p>
         </div>
       </div>
@@ -152,10 +210,13 @@ function Sidebar({ view, go }: { view: View; go: (v: View) => void }) {
         })}
       </nav>
       <SidebarLiveCard />
+      <div className="px-3 pb-1 shrink-0">
+        <AccountChip />
+      </div>
       <div className="px-4 py-4 border-t border-line flex items-center justify-between gap-2 shrink-0">
         <ThemeToggle />
         <p className="text-[11px] text-mut font-semibold">
-          Offline · <span className="font-mono">v1.0</span>
+          Offline · <span className="font-mono">v2.0</span>
         </p>
       </div>
     </aside>
@@ -172,7 +233,7 @@ function MobileNav({ view, go }: { view: View; go: (v: View) => void }) {
       style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
       aria-label="Main navigation"
     >
-      <div className="grid grid-cols-6">
+      <div className="grid grid-cols-7">
         {NAV.map((n) => {
           const on = view === n.v;
           const isTimer = n.v === "timer";
@@ -182,15 +243,16 @@ function MobileNav({ view, go }: { view: View; go: (v: View) => void }) {
               type="button"
               onClick={() => go(n.v)}
               aria-current={on ? "page" : undefined}
-              className={`relative flex flex-col items-center gap-[3px] pt-2.5 pb-2 transition-colors ${
+              aria-label={n.label}
+              className={`relative flex flex-col items-center gap-[3px] pt-2.5 pb-2 min-w-0 transition-colors ${
                 on ? "text-pine" : "text-mut active:text-ink"
               }`}
             >
-              {on && <span className="absolute top-0 h-[3px] w-9 rounded-b-full bg-pine" />}
-              <I n={n.icon} className="h-[21px] w-[21px]" />
-              <span className="text-[9.5px] font-bold leading-none">{n.label}</span>
+              {on && <span className="absolute top-0 h-[3px] w-7 rounded-b-full bg-pine" />}
+              <I n={n.icon} className="h-[20px] w-[20px]" />
+              <span className="text-[8.5px] sm:text-[9.5px] font-bold leading-none tracking-tight">{n.short}</span>
               {isTimer && hasActiveTimer && (
-                <span className="absolute top-1 right-2 flex h-2 w-2">
+                <span className="absolute top-1 right-1.5 flex h-2 w-2">
                   <span className="pulse-dot absolute inline-flex h-full w-full rounded-full bg-pine" />
                   <span className="relative inline-flex h-2 w-2 rounded-full bg-pine" />
                 </span>
@@ -209,7 +271,7 @@ function Splash() {
       <div className="flex flex-col items-center gap-4">
         <Logo className="h-14 w-14 animate-pulse" />
         <div className="text-center">
-          <p className="font-display font-extrabold text-[20px] tracking-tight">Tempo</p>
+          <p className="font-display font-extrabold text-[20px] tracking-tight">MyTimer</p>
           <p className="text-[12.5px] text-mut mt-1 flex items-center gap-2 justify-center">
             <I n="timer" className="h-4 w-4 spin-slow" />
             Opening your local data…
@@ -221,16 +283,30 @@ function Splash() {
 }
 
 function Shell() {
-  const { ready } = useApp();
-  const { user, loading: authLoading, isConfigured } = useAuth();
+  const { ready, guestLocal } = useApp();
+  const { user } = useAuth();
+  const [accountOpen, setAccountOpen] = useState(false);
+  const promptedGuestRef = useRef(false);
+
+  /* After signing in with pre-login local data on this device, open the
+     account dialog automatically so the user can move it into the account. */
+  useEffect(() => {
+    if (ready && guestLocal && !promptedGuestRef.current) {
+      promptedGuestRef.current = true;
+      setAccountOpen(true);
+    }
+  }, [ready, guestLocal]);
+
+  const accountModalVal = useMemo(() => ({ openAccount: () => setAccountOpen(true) }), []);
+
   const [view, setView] = useState<View>(() => {
     try {
       const v = localStorage.getItem(VIEW_KEY);
-      if (v && NAV.some((n) => n.v === v)) return v as View;
+      if (v && ALL_VIEWS.includes(v as View)) return v as View;
     } catch {
       /* fresh browser */
     }
-    return "timer";
+    return "dashboard";
   });
 
   const go = (v: View) => {
@@ -246,31 +322,33 @@ function Shell() {
 
   const navVal = useMemo(() => ({ view, go }), [view]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Show loading while checking auth (only if Supabase is configured)
-  if (isConfigured && authLoading) {
-    return <Splash />;
-  }
-
-  // Show auth screen if Supabase is configured and user is not logged in
-  if (isConfigured && !user) {
-    return <AuthScreen />;
-  }
-
-  // If Supabase is not configured, skip auth and show main app (local-only mode)
   if (!ready) return <Splash />;
 
   return (
+    <AccountModalContext.Provider value={accountModalVal}>
     <NavContext.Provider value={navVal}>
       <Sidebar view={view} go={go} />
 
       <header className="md:hidden sticky top-0 z-40 bg-bg/92 backdrop-blur-sm border-b border-line">
         <div className="h-14 px-4 flex items-center justify-between gap-2">
-          <button type="button" className="flex items-center gap-2" onClick={() => go("timer")} aria-label="Tempo home">
+          <button type="button" className="flex items-center gap-2" onClick={() => go("timer")} aria-label="MyTimer home">
             <Logo className="h-8 w-8" />
-            <span className="font-display font-extrabold text-[16.5px] tracking-tight">Tempo</span>
+            <span className="font-display font-extrabold text-[16.5px] tracking-tight">MyTimer</span>
           </button>
           <div className="flex items-center gap-1.5">
             <LivePill onClick={() => go("timer")} />
+            <button
+              type="button"
+              className={`icon-btn h-10 w-10 border bg-surface relative ${
+                user ? "border-pine/40 text-pine" : "border-line"
+              }`}
+              onClick={() => setAccountOpen(true)}
+              aria-label={user ? "Account and cloud sync" : "Sign in and cloud sync"}
+              title={user ? "Account & cloud sync" : "Sign in & sync"}
+            >
+              <I n="database" className="h-[18px] w-[18px]" />
+              {user && <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-pine" />}
+            </button>
             <ThemeToggle />
           </div>
         </div>
@@ -279,10 +357,12 @@ function Shell() {
       <main className="md:pl-[232px]">
         <div className="max-w-[1060px] mx-auto px-4 sm:px-6 py-5 sm:py-7 pb-[calc(96px+env(safe-area-inset-bottom))] md:pb-14">
           <div key={view} className="animate-view">
-            {view === "timer" && <TimerView />}
             {view === "dashboard" && <DashboardView />}
-            {view === "history" && <HistoryView />}
+            {view === "timer" && <TimerView />}
+            {view === "tasks" && <TasksView />}
+            {view === "garden" && <GardenView />}
             {view === "stats" && <StatsView />}
+            {view === "history" && <HistoryView />}
             {view === "heatmap" && <HeatmapView />}
             {view === "settings" && <SettingsView />}
           </div>
@@ -290,17 +370,53 @@ function Shell() {
       </main>
 
       <MobileNav view={view} go={go} />
+      <AccountModal open={accountOpen} onClose={() => setAccountOpen(false)} />
       <Toasts />
     </NavContext.Provider>
+    </AccountModalContext.Provider>
+  );
+}
+
+/**
+ * Chooses the local database scope before mounting the app state:
+ *   - signed out → guest database (`tempo-tracker`, existing local data)
+ *   - signed in  → private per-account database (`tempo-tracker-u-<id>`)
+ * The key remounts AppProvider on account changes so no state can leak from
+ * one account into another.
+ */
+function Root() {
+  const { user, loading, isConfigured, passwordRecovery } = useAuth();
+  const scope = user?.id ?? null;
+
+  useMemo(() => {
+    setDbScope(scope);
+  }, [scope]);
+
+  if (isConfigured && loading) return <Splash />;
+
+  /* Password-reset email link: show the "choose a new password" form before
+     mounting the app so the user can't miss it. */
+  if (isConfigured && passwordRecovery) {
+    return (
+      <div className="min-h-screen grid place-items-center p-4">
+        <div className="card p-6 w-full max-w-md">
+          <AuthPanel />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <AppProvider key={scope ?? "guest"} userId={scope}>
+      <Shell />
+    </AppProvider>
   );
 }
 
 export default function App() {
   return (
     <AuthProvider>
-      <AppProvider>
-        <Shell />
-      </AppProvider>
+      <Root />
     </AuthProvider>
   );
 }
