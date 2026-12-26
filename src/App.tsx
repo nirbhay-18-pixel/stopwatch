@@ -144,6 +144,7 @@ function SidebarEntLiveCard() {
   );
 }
 
+
 /* tiny accessor so sidebar pieces can navigate without prop drilling */
 let goFn: (v: View) => void = () => {};
 function useGoSafe() {
