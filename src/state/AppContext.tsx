@@ -27,6 +27,7 @@ import {
   DEFAULT_SETTINGS,
   SETTINGS_KEY,
   cleanText,
+  dayKey,
   download,
   fmtDur,
   getElapsed,
@@ -138,12 +139,15 @@ import {
 } from "../lib/garden";
 import {
   DEFAULT_ACTIVITY_RULES,
+  buildYouTubeSessionForKey,
+  collectYouTubeSessionUpserts,
   defaultStudySources,
   emptyStudyActivityTombstones,
   makeApprovedVideo,
   makeStudySource,
   normalizeActivityRules,
   sanitizeActivityRecord,
+  youtubeSessionId,
   type ActivityRecord,
   type ActivityRules,
   type ApprovedVideo,
@@ -653,6 +657,23 @@ export function AppProvider({
       resetAtRef.current = merged.resetAt;
       await dbSetMeta("syncResetAt", merged.resetAt);
     }
+
+    /* Reconcile verified YouTube playback into original History sessions (idempotent, respects tombstones). */
+    const ytUpserts = collectYouTubeSessionUpserts(
+      activityRecordsRef.current,
+      approvedVideosRef.current,
+      sessionsRef.current,
+      merged.deleted.sessions,
+    );
+    if (ytUpserts.length > 0) {
+      await dbPutAll("sessions", ytUpserts);
+      const upsertIds = new Set(ytUpserts.map((s) => s.id));
+      const mergedSess = [...ytUpserts, ...sessionsRef.current.filter((s) => !upsertIds.has(s.id))].sort(
+        (a, b) => b.startedAt - a.startedAt,
+      );
+      sessionsRef.current = mergedSess;
+      setSessions(mergedSess);
+    }
   }, []);
 
   /* ------------------------------ toasts -------------------------------- */
@@ -776,6 +797,18 @@ export function AppProvider({
         if (saSourcesRaw.length === 0) void dbPutAll("studySources", loadedSources);
         const loadedVideos = [...saVideosRaw].sort((a, b) => b.updatedAt - a.updatedAt);
         const loadedRecords = [...saRecordsRaw].sort((a, b) => b.startedAt - a.startedAt);
+        const ytBootUpserts = collectYouTubeSessionUpserts(loadedRecords, loadedVideos, sess, tomb.sessions);
+        if (ytBootUpserts.length > 0) {
+          void dbPutAll("sessions", ytBootUpserts);
+          const upsertIds = new Set(ytBootUpserts.map((s) => s.id));
+          sess.splice(
+            0,
+            sess.length,
+            ...[...ytBootUpserts, ...sess.filter((s) => !upsertIds.has(s.id))].sort(
+              (a, b) => b.startedAt - a.startedAt,
+            ),
+          );
+        }
         const loadedRules = normalizeActivityRules(saRulesRaw);
         const loadedRulesAt = Number(saRulesAtRaw) || 0;
         const loadedSaTomb: StudyActivityTombstones =
@@ -2579,6 +2612,33 @@ export function AppProvider({
       activityRecordsRef.current = next;
       setActivityRecords(next);
       await dbPut("activityRecords", cleaned);
+
+      /* Mirror verified PRODUCTIVE YouTube playback into original History as one combined session per day+video. */
+      if (
+        cleaned.sourceKind === "youtube" &&
+        cleaned.videoId &&
+        cleaned.verified &&
+        cleaned.classification === "PRODUCTIVE" &&
+        cleaned.durationMs >= 1000
+      ) {
+        const dk = dayKey(cleaned.startedAt);
+        const sid = youtubeSessionId(dk, cleaned.videoId);
+        const built = buildYouTubeSessionForKey(
+          dk,
+          cleaned.videoId,
+          next,
+          approvedVideosRef.current,
+          tombstonesRef.current.sessions[sid] ?? 0,
+        );
+        if (built) {
+          await dbPut("sessions", built);
+          const nextSessions = [built, ...sessionsRef.current.filter((s) => s.id !== built.id)].sort(
+            (a, b) => b.startedAt - a.startedAt,
+          );
+          sessionsRef.current = nextSessions;
+          setSessions(nextSessions);
+        }
+      }
       return cleaned;
     },
     [],
@@ -2586,14 +2646,52 @@ export function AppProvider({
 
   const deleteActivityRecord = useCallback(
     async (id: string) => {
+      const removed = activityRecordsRef.current.find((r) => r.id === id);
       const next = activityRecordsRef.current.filter((r) => r.id !== id);
       activityRecordsRef.current = next;
       setActivityRecords(next);
       await dbDelete("activityRecords", id);
       addStudyActivityTombstone("records", id);
+
+      /* Keep the mirrored YouTube History session aligned after removing an interval. */
+      if (
+        removed &&
+        removed.sourceKind === "youtube" &&
+        removed.videoId &&
+        removed.verified &&
+        removed.classification === "PRODUCTIVE"
+      ) {
+        const dk = dayKey(removed.startedAt);
+        const sid = youtubeSessionId(dk, removed.videoId);
+        const existingSession = sessionsRef.current.find((s) => s.id === sid);
+        if (existingSession) {
+          const rebuilt = buildYouTubeSessionForKey(
+            dk,
+            removed.videoId,
+            next,
+            approvedVideosRef.current,
+            tombstonesRef.current.sessions[sid] ?? 0,
+          );
+          if (rebuilt) {
+            const updated: Session = { ...rebuilt, updatedAt: Date.now() };
+            await dbPut("sessions", updated);
+            const nextSessions = [updated, ...sessionsRef.current.filter((s) => s.id !== sid)].sort(
+              (a, b) => b.startedAt - a.startedAt,
+            );
+            sessionsRef.current = nextSessions;
+            setSessions(nextSessions);
+          } else {
+            await dbDelete("sessions", sid);
+            const remaining = sessionsRef.current.filter((s) => s.id !== sid);
+            sessionsRef.current = remaining;
+            setSessions(remaining);
+            addTombstone("sessions", sid);
+          }
+        }
+      }
       toast("info", "Activity record deleted.");
     },
-    [addStudyActivityTombstone, toast],
+    [addStudyActivityTombstone, addTombstone, toast],
   );
 
   const updateActivityRules = useCallback((patch: Partial<ActivityRules>) => {

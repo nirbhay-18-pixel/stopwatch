@@ -13,7 +13,7 @@
      periods never count as productive playback time.
    --------------------------------------------------------------------------- */
 
-import { dayKey, nextDayStart, startOfDay, startOfMonth, startOfWeek, addDays, uid } from "./core";
+import { dayKey, nextDayStart, startOfDay, startOfMonth, startOfWeek, addDays, uid, type Segment, type Session } from "./core";
 
 export type ActivityState =
   | "PRODUCTIVE"
@@ -702,4 +702,201 @@ export function mergeStudyActivitySnapshots(
     rulesAt: Math.max(local.rulesAt, remote.rulesAt),
     deleted,
   };
+}
+
+/* ------------------ grouping & original History sync --------------------- */
+
+export interface ActivityGroup {
+  key: string;
+  dayKey: string;
+  sourceId?: string;
+  sourceName: string;
+  sourceKind: SourceKind;
+  videoId?: string;
+  title: string;
+  classification: ActivityClassification;
+  verified: boolean;
+  totalDurationMs: number;
+  totalIdleMs: number;
+  firstStartedAt: number;
+  lastEndedAt: number;
+  latestStartedAt: number;
+  /** Individual playback/launch records, newest first. */
+  items: ActivityRecord[];
+}
+
+/**
+ * Group activity records by calendar day, source/video, classification, and
+ * verification status so repeated short playback bursts collapse into a single
+ * total-time row with expandable per-interval details.
+ * Verified PRODUCTIVE records are never mixed with unverified/distracted/idle rows.
+ */
+export function groupActivityRecords(records: ActivityRecord[]): ActivityGroup[] {
+  const map = new Map<string, ActivityGroup>();
+  for (const r of records) {
+    const dk = dayKey(r.startedAt);
+    const srcPart = r.sourceId ?? `${r.sourceKind}:${r.sourceName}`;
+    const vidPart = r.videoId ?? "";
+    const key = `${dk}|${srcPart}|${vidPart}|${r.classification}|${r.verified ? "v" : "u"}`;
+    const dur = Math.max(0, r.durationMs);
+    const idl = Math.max(0, r.idleMs);
+    const title = r.videoTitle || r.sourceName;
+    const end = Math.max(r.endedAt, r.startedAt + dur);
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, {
+        key,
+        dayKey: dk,
+        ...(r.sourceId ? { sourceId: r.sourceId } : {}),
+        sourceName: r.sourceName,
+        sourceKind: r.sourceKind,
+        ...(r.videoId ? { videoId: r.videoId } : {}),
+        title,
+        classification: r.classification,
+        verified: r.verified,
+        totalDurationMs: dur,
+        totalIdleMs: idl,
+        firstStartedAt: r.startedAt,
+        lastEndedAt: end,
+        latestStartedAt: r.startedAt,
+        items: [r],
+      });
+    } else {
+      existing.totalDurationMs += dur;
+      existing.totalIdleMs += idl;
+      existing.firstStartedAt = Math.min(existing.firstStartedAt, r.startedAt);
+      existing.lastEndedAt = Math.max(existing.lastEndedAt, end);
+      if (r.startedAt >= existing.latestStartedAt) {
+        existing.latestStartedAt = r.startedAt;
+        if (r.videoTitle) existing.title = r.videoTitle;
+      }
+      existing.items.push(r);
+    }
+  }
+  const groups = [...map.values()];
+  for (const g of groups) {
+    g.items.sort((a, b) => b.startedAt - a.startedAt);
+  }
+  groups.sort((a, b) => b.lastEndedAt - a.lastEndedAt || b.latestStartedAt - a.latestStartedAt);
+  return groups;
+}
+
+/** Deterministic ID linking verified YouTube playback for a day+video into MyTimer History. */
+export function youtubeSessionId(dk: string, videoId: string): string {
+  return `yt-${dk}-${videoId}`;
+}
+
+export function isYouTubeActivitySession(s: Pick<Session, "id">): boolean {
+  return s.id.startsWith("yt-");
+}
+
+/**
+ * Build a single combined MyTimer `Session` from all verified PRODUCTIVE
+ * YouTube `ActivityRecord`s sharing the same `(dayKey, videoId)`.
+ * Respects any session delete tombstone by ignoring records at or before it.
+ */
+export function buildYouTubeSessionForKey(
+  dk: string,
+  videoId: string,
+  records: ActivityRecord[],
+  videos: ApprovedVideo[],
+  sessionTombstoneAt = 0,
+): Session | null {
+  const qualifying = records
+    .filter((r) => {
+      if (r.sourceKind !== "youtube") return false;
+      if (r.videoId !== videoId) return false;
+      if (!r.verified || r.classification !== "PRODUCTIVE") return false;
+      if (r.durationMs < 1000) return false;
+      if (dayKey(r.startedAt) !== dk) return false;
+      const recTs = Math.max(r.updatedAt, r.endedAt, r.createdAt);
+      if (sessionTombstoneAt > 0 && recTs <= sessionTombstoneAt) return false;
+      return true;
+    })
+    .sort((a, b) => a.startedAt - b.startedAt);
+
+  if (qualifying.length === 0) return null;
+
+  const videoMeta = videos.find((v) => v.videoId === videoId);
+  const segments: Segment[] = qualifying.map((r) => {
+    const dur = Math.round(Math.max(0, r.durationMs));
+    const end = Math.max(r.endedAt, r.startedAt + dur);
+    return {
+      startedAt: r.startedAt,
+      endedAt: end,
+      duration: dur,
+      pausedMs: 0,
+    };
+  });
+
+  const totalDuration = segments.reduce((sum, s) => sum + s.duration, 0);
+  if (totalDuration < 1000) return null;
+
+  const startedAt = segments[0].startedAt;
+  const endedAt = Math.max(...segments.map((s) => s.endedAt ?? s.startedAt + s.duration));
+  const createdAt = Math.min(...qualifying.map((r) => r.createdAt || r.startedAt));
+  const updatedAt = Math.max(...qualifying.map((r) => Math.max(r.updatedAt, r.endedAt, r.createdAt)));
+  const latestTitle =
+    [...qualifying].reverse().find((r) => r.videoTitle && r.videoTitle.trim())?.videoTitle?.trim() ||
+    videoMeta?.title?.trim() ||
+    videoId;
+
+  return {
+    id: youtubeSessionId(dk, videoId),
+    mode: "study",
+    category: videoMeta?.subject?.trim() || "YouTube",
+    topic: latestTitle.slice(0, 140),
+    task: "YouTube · verified",
+    timerType: "stopwatch",
+    startedAt,
+    endedAt,
+    duration: totalDuration,
+    pausedMs: 0,
+    segments,
+    createdAt,
+    updatedAt,
+  };
+}
+
+/**
+ * Reconcile all verified PRODUCTIVE YouTube records into missing or outdated
+ * `Session` entries without overwriting newer manual user edits or resurrecting
+ * tombstoned deletions. Returns only sessions that need to be inserted/updated.
+ */
+export function collectYouTubeSessionUpserts(
+  records: ActivityRecord[],
+  videos: ApprovedVideo[],
+  existingSessions: Session[],
+  deletedSessionTombstones: Record<string, number>,
+): Session[] {
+  const keys = new Map<string, { dk: string; videoId: string }>();
+  for (const r of records) {
+    if (r.sourceKind !== "youtube" || !r.videoId || !r.verified || r.classification !== "PRODUCTIVE") continue;
+    if (r.durationMs < 1000) continue;
+    const dk = dayKey(r.startedAt);
+    const id = youtubeSessionId(dk, r.videoId);
+    if (!keys.has(id)) keys.set(id, { dk, videoId: r.videoId });
+  }
+
+  const byId = new Map(existingSessions.map((s) => [s.id, s]));
+  const upserts: Session[] = [];
+  for (const [id, { dk, videoId }] of keys.entries()) {
+    const built = buildYouTubeSessionForKey(dk, videoId, records, videos, deletedSessionTombstones[id] ?? 0);
+    if (!built) continue;
+    const existing = byId.get(id);
+    if (!existing) {
+      upserts.push(built);
+      continue;
+    }
+    const existingTs = existing.updatedAt ?? existing.createdAt ?? 0;
+    const builtTs = built.updatedAt ?? built.createdAt ?? 0;
+    if (builtTs <= existingTs) continue;
+    const sameStats =
+      existing.duration === built.duration &&
+      (existing.segments?.length ?? 0) === (built.segments?.length ?? 0) &&
+      existing.startedAt === built.startedAt &&
+      existing.endedAt === built.endedAt;
+    if (!sameStats) upserts.push(built);
+  }
+  return upserts;
 }

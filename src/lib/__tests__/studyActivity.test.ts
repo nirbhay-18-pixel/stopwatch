@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ACTIVITY_RULES,
+  buildYouTubeSessionForKey,
+  collectYouTubeSessionUpserts,
   computeActivityAnalytics,
   defaultStudyActivitySnapshot,
   defaultStudySources,
   extractYouTubeVideoId,
+  groupActivityRecords,
+  isYouTubeActivitySession,
   makeApprovedVideo,
   mergeStudyActivitySnapshots,
   normalizeActivityRules,
@@ -12,8 +16,10 @@ import {
   sanitizeActivityRecord,
   sanitizeStudyActivitySnapshot,
   sourceTimeTotals,
+  youtubeSessionId,
   type ActivityRecord,
 } from "../studyActivity";
+import { dayKey } from "../core";
 import { defaultGarden } from "../garden";
 import { emptyTombstones, mergeSnapshots, type SyncSnapshot } from "../sync";
 import migration005 from "../../../supabase/migrations/005_study_activity.sql?raw";
@@ -221,5 +227,160 @@ describe("cross-device sync & migration 005", () => {
     expect(csp).toMatch(/frame-src[^;]*https:\/\/www\.youtube\.com/);
     expect(csp).not.toMatch(/frame-src\s+'none'/);
     expect(csp).toMatch(/frame-ancestors\s+'none'/);
+  });
+});
+
+describe("activity grouping & original History session sync", () => {
+  const VIDEO_ID = "ZKT3aaU1NiM";
+  const VIDEO_TITLE = "Manzil 2027: BASIC MATHEMATICS in 1 Shot";
+  const baseDay = new Date(2026, 11, 31, 14, 28, 12).getTime();
+  const fourBursts: ActivityRecord[] = [
+    makeRec({
+      id: "b1",
+      videoId: VIDEO_ID,
+      videoTitle: VIDEO_TITLE,
+      startedAt: baseDay,
+      endedAt: baseDay + 7_000,
+      durationMs: 7_000,
+      createdAt: baseDay,
+      updatedAt: baseDay + 7_000,
+    }),
+    makeRec({
+      id: "b2",
+      videoId: VIDEO_ID,
+      videoTitle: VIDEO_TITLE,
+      startedAt: baseDay + 628_000,
+      endedAt: baseDay + 631_000,
+      durationMs: 3_000,
+      createdAt: baseDay + 628_000,
+      updatedAt: baseDay + 631_000,
+    }),
+    makeRec({
+      id: "b3",
+      videoId: VIDEO_ID,
+      videoTitle: VIDEO_TITLE,
+      startedAt: baseDay + 635_000,
+      endedAt: baseDay + 637_000,
+      durationMs: 2_000,
+      createdAt: baseDay + 635_000,
+      updatedAt: baseDay + 637_000,
+    }),
+    makeRec({
+      id: "b4",
+      videoId: VIDEO_ID,
+      videoTitle: VIDEO_TITLE,
+      startedAt: baseDay + 851_000,
+      endedAt: baseDay + 857_000,
+      durationMs: 6_000,
+      createdAt: baseDay + 851_000,
+      updatedAt: baseDay + 857_000,
+    }),
+  ];
+
+  it("collapses multiple bursts of the same video & day into one total row with newest-first details", () => {
+    const distracted = makeRec({
+      id: "d1",
+      videoId: VIDEO_ID,
+      videoTitle: VIDEO_TITLE,
+      classification: "DISTRACTED",
+      verified: false,
+      startedAt: baseDay + 900_000,
+      endedAt: baseDay + 915_000,
+      durationMs: 15_000,
+      updatedAt: baseDay + 915_000,
+    });
+    const prevDay = makeRec({
+      id: "p1",
+      videoId: VIDEO_ID,
+      videoTitle: VIDEO_TITLE,
+      startedAt: baseDay - 86_400_000,
+      endedAt: baseDay - 86_400_000 + 30_000,
+      durationMs: 30_000,
+      updatedAt: baseDay - 86_400_000 + 30_000,
+    });
+    const groups = groupActivityRecords([...fourBursts, distracted, prevDay]);
+    expect(groups).toHaveLength(3);
+
+    const todayVerified = groups.find((g) => g.verified && g.dayKey === dayKey(baseDay))!;
+    expect(todayVerified.totalDurationMs).toBe(18_000);
+    expect(todayVerified.items.map((r) => r.id)).toEqual(["b4", "b3", "b2", "b1"]);
+    expect(todayVerified.firstStartedAt).toBe(baseDay);
+    expect(todayVerified.lastEndedAt).toBe(baseDay + 857_000);
+  });
+
+  it("mirrors verified YouTube playback into a deterministic Session with chronological segments", () => {
+    const dk = dayKey(baseDay);
+    const videos = [makeApprovedVideo({ urlOrId: VIDEO_ID, title: "basic maths", subject: "Maths" }, baseDay)!];
+    const unverified = makeRec({
+      id: "u1",
+      sourceId: "src-chatgpt",
+      sourceName: "ChatGPT",
+      sourceKind: "chatgpt",
+      videoId: undefined,
+      classification: "UNVERIFIED",
+      verified: false,
+      startedAt: baseDay,
+      endedAt: baseDay,
+      durationMs: 0,
+    });
+    const distracted = makeRec({
+      id: "d2",
+      videoId: VIDEO_ID,
+      classification: "DISTRACTED",
+      verified: false,
+      startedAt: baseDay + 1000,
+      endedAt: baseDay + 10_000,
+      durationMs: 9_000,
+    });
+
+    const session = buildYouTubeSessionForKey(dk, VIDEO_ID, [...fourBursts, unverified, distracted], videos);
+    expect(session).not.toBeNull();
+    expect(session!.id).toBe(youtubeSessionId(dk, VIDEO_ID));
+    expect(isYouTubeActivitySession(session!)).toBe(true);
+    expect(session!.mode).toBe("study");
+    expect(session!.category).toBe("Maths");
+    expect(session!.topic).toBe(VIDEO_TITLE);
+    expect(session!.task).toBe("YouTube · verified");
+    expect(session!.duration).toBe(18_000);
+    expect(session!.pausedMs).toBe(0);
+    expect(session!.segments).toHaveLength(4);
+    expect(session!.segments!.map((s) => s.duration)).toEqual([7_000, 3_000, 2_000, 6_000]);
+  });
+
+  it("respects tombstones, skips unchanged sessions, and protects newer manual edits", () => {
+    const dk = dayKey(baseDay);
+    const sid = youtubeSessionId(dk, VIDEO_ID);
+    const videos = [makeApprovedVideo({ urlOrId: VIDEO_ID, title: "basic maths", subject: "Maths" }, baseDay)!];
+
+    const first = collectYouTubeSessionUpserts(fourBursts, videos, [], {});
+    expect(first).toHaveLength(1);
+    expect(first[0].duration).toBe(18_000);
+
+    // Re-running with the resulting session is idempotent (0 upserts).
+    expect(collectYouTubeSessionUpserts(fourBursts, videos, first, {})).toHaveLength(0);
+
+    // A tombstoned deletion prevents old records from resurrecting.
+    const tomb = { [sid]: baseDay + 900_000 };
+    expect(collectYouTubeSessionUpserts(fourBursts, videos, [], tomb)).toHaveLength(0);
+
+    // A newer manual edit in History is never clobbered by older activity records.
+    const edited = { ...first[0], category: "Physics", updatedAt: baseDay + 999_999 };
+    expect(collectYouTubeSessionUpserts(fourBursts, videos, [edited], {})).toHaveLength(0);
+
+    // New playback recorded AFTER a delete tombstone only counts the new interval.
+    const afterDelete = makeRec({
+      id: "b5",
+      videoId: VIDEO_ID,
+      videoTitle: VIDEO_TITLE,
+      startedAt: baseDay + 910_000,
+      endedAt: baseDay + 930_000,
+      durationMs: 20_000,
+      createdAt: baseDay + 910_000,
+      updatedAt: baseDay + 930_000,
+    });
+    const recreated = collectYouTubeSessionUpserts([...fourBursts, afterDelete], videos, [], tomb);
+    expect(recreated).toHaveLength(1);
+    expect(recreated[0].duration).toBe(20_000);
+    expect(recreated[0].segments).toHaveLength(1);
   });
 });

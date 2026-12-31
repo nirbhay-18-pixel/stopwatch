@@ -4,6 +4,7 @@ import { useNav } from "../state/nav";
 import { Btn, Confirm, EmptyState, Field, I, Modal } from "../components/ui";
 import { StatusBadge } from "../components/goal";
 import { fmtGoalDuration } from "../lib/goals";
+import { isYouTubeActivitySession } from "../lib/studyActivity";
 import {
   MODE_LABEL,
   clampInt,
@@ -269,6 +270,12 @@ export function HistoryView() {
                                 Pomodoro
                               </span>
                             )}
+                            {isYouTubeActivitySession(s) && (
+                              <span className="text-[10px] font-bold uppercase tracking-[0.12em] rounded px-1.5 py-0.5 text-pine bg-pine/10 inline-flex items-center gap-1">
+                                <I n="play" className="h-3 w-3" />
+                                YouTube · Verified
+                              </span>
+                            )}
                             {s.taskId && linkedTask(s.taskId) && (
                               <span className="text-[10px] font-bold uppercase tracking-[0.12em] rounded px-1.5 py-0.5 text-pine bg-pine/10 inline-flex items-center gap-1 max-w-[160px] truncate">
                                 <I n="tasks" className="h-3 w-3 shrink-0" />
@@ -366,18 +373,20 @@ export function HistoryView() {
                         </div>
                       )}
 
-                      {/* segments — expandable, only for sessions with multiple segments (continued sessions) */}
-                      {segmentsOf(s).length > 1 && (
+                      {/* segments — expandable for continued sessions and verified YouTube study sessions */}
+                      {(segmentsOf(s).length > 1 || isYouTubeActivitySession(s)) && (
                         <div className="mt-3 pt-3 border-t border-line">
                           <button
                             type="button"
                             onClick={() => toggleSegments(s.id)}
                             aria-expanded={openSegments.has(s.id)}
                             aria-controls={`segments-${s.id}`}
-                            className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-other transition-all active:scale-[0.97]"
+                            className={`inline-flex items-center gap-1.5 text-[12.5px] font-bold transition-all active:scale-[0.97] ${
+                              isYouTubeActivitySession(s) ? "text-pine" : "text-other"
+                            }`}
                           >
                             <I n="clock" className="h-4 w-4" />
-                            {segmentsOf(s).length} Segment{segmentsOf(s).length === 1 ? "" : "s"}
+                            {segmentsOf(s).length} {isYouTubeActivitySession(s) ? (segmentsOf(s).length === 1 ? "interval" : "intervals") : (segmentsOf(s).length === 1 ? "Segment" : "Segments")} · Details
                             <I
                               n="chevronDown"
                               className={`h-3.5 w-3.5 transition-transform duration-200 ${openSegments.has(s.id) ? "rotate-180" : ""}`}
@@ -389,7 +398,7 @@ export function HistoryView() {
                                 <li key={i} className="rounded-lg bg-raise/55 px-3 py-2">
                                   <div className="flex items-center justify-between gap-3">
                                     <span className="font-mono text-[11.5px] font-bold text-mut tabular">
-                                      Segment {i + 1}
+                                      {isYouTubeActivitySession(s) ? `Part ${i + 1}` : `Segment ${i + 1}`}
                                     </span>
                                     <span className="font-mono text-[13px] font-extrabold tabular">{fmtDur(seg.duration)}</span>
                                   </div>

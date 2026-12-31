@@ -16,9 +16,11 @@ import { fmtClock, fmtDate, fmtDur, fmtTime } from "../lib/core";
 import {
   computeActivityAnalytics,
   extractYouTubeVideoId,
+  groupActivityRecords,
   isValidHttpUrl,
   resolvePlaybackState,
   sourceTimeTotals,
+  type ActivityGroup,
   type ActivityPeriod,
   type ActivityState,
   type ApprovedVideo,
@@ -60,6 +62,129 @@ function StateBadge({ state }: { state: ActivityState }) {
       <span className={`h-2 w-2 rounded-full ${m.dot} ${state === "PRODUCTIVE" ? "animate-pulse" : ""}`} />
       {m.label}
     </span>
+  );
+}
+
+function ActivityGroupList({
+  groups,
+  showDate = false,
+  onDeleteRecord,
+  maxHeightClass = "max-h-[340px]",
+}: {
+  groups: ActivityGroup[];
+  showDate?: boolean;
+  onDeleteRecord?: (id: string) => void;
+  maxHeightClass?: string;
+}) {
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+
+  const toggle = (key: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
+  return (
+    <ul className={`space-y-2 ${maxHeightClass} overflow-y-auto pr-1`}>
+      {groups.map((g) => {
+        const isOpen = expanded.has(g.key);
+        const isUnverifiedLaunch = g.classification === "UNVERIFIED" && g.totalDurationMs === 0;
+        const mirroredToHistory =
+          g.sourceKind === "youtube" && Boolean(g.videoId) && g.verified && g.classification === "PRODUCTIVE" && g.totalDurationMs >= 1000;
+        const count = g.items.length;
+
+        return (
+          <li key={g.key} className="rounded-lg border border-line bg-surface px-3 py-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="text-[12.5px] font-semibold truncate">{g.title}</p>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-mut">
+                  <span>
+                    {g.classification} {g.verified ? "· verified" : "· unverified"}
+                  </span>
+                  {mirroredToHistory && (
+                    <span className="rounded bg-pine/10 px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-[0.08em] text-pine">
+                      In History
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="text-right shrink-0">
+                <p className="font-mono text-[12px] font-extrabold tabular leading-tight">
+                  {isUnverifiedLaunch ? "Opened" : fmtDur(g.totalDurationMs)}
+                </p>
+                <p className="font-mono text-[10px] text-mut mt-0.5">
+                  {showDate ? `${fmtDate(g.latestStartedAt)} · ` : ""}
+                  {fmtTime(g.latestStartedAt)}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-2 pt-1.5 border-t border-line/70 flex items-center justify-between gap-2">
+              <span className="text-[10.5px] font-mono text-mut tabular">
+                {count} {isUnverifiedLaunch ? (count === 1 ? "launch" : "launches") : count === 1 ? "interval" : "intervals"}
+                {count > 1 && !isUnverifiedLaunch ? ` · ${fmtTime(g.firstStartedAt)} – ${fmtTime(g.lastEndedAt)}` : ""}
+              </span>
+              <button
+                type="button"
+                onClick={() => toggle(g.key)}
+                aria-expanded={isOpen}
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-pine hover:underline shrink-0"
+              >
+                {isOpen ? "Hide details" : "Details"}
+                <I
+                  n="chevronDown"
+                  className={`h-3.5 w-3.5 transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`}
+                />
+              </button>
+            </div>
+
+            {isOpen && (
+              <ul className="mt-2 space-y-1.5 animate-view">
+                {g.items.map((r) => {
+                  const endTs = Math.max(r.endedAt, r.startedAt + Math.max(0, r.durationMs));
+                  const isLaunch = r.classification === "UNVERIFIED" && r.durationMs === 0;
+                  return (
+                    <li
+                      key={r.id}
+                      className="rounded-md bg-raise/60 px-2.5 py-1.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1 font-mono text-[10.5px] text-mut tabular">
+                        {showDate && <span className="mr-1.5">{fmtDate(r.startedAt)}</span>}
+                        <span className="text-ink/85">{fmtTime(r.startedAt)}</span>
+                        {!isLaunch && (
+                          <>
+                            <span> – </span>
+                            <span className="text-ink/85">{fmtTime(endTs)}</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="font-mono text-[11px] font-bold tabular text-ink">
+                          {isLaunch ? "Opened" : fmtDur(r.durationMs)}
+                        </span>
+                        {onDeleteRecord && (
+                          <button
+                            type="button"
+                            className="icon-btn h-6 w-6 hover:text-danger"
+                            onClick={() => onDeleteRecord(r.id)}
+                            aria-label="Delete activity interval"
+                          >
+                            <I n="trash" className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -491,7 +616,7 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
     }
   };
 
-  const recentRecords = useMemo(() => activityRecords.slice(0, 8), [activityRecords]);
+  const groupedRecent = useMemo(() => groupActivityRecords(activityRecords).slice(0, 10), [activityRecords]);
 
   return (
     <div className="space-y-4">
@@ -723,26 +848,16 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
           </section>
 
           <section className="card p-4" aria-label="Recent workspace history">
-            <h2 className="font-display font-bold text-[15px] mb-3">Recent activity</h2>
-            {recentRecords.length === 0 ? (
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <h2 className="font-display font-bold text-[15px]">Recent activity</h2>
+              {groupedRecent.length > 0 && (
+                <span className="text-[10.5px] font-semibold text-mut">Grouped total</span>
+              )}
+            </div>
+            {groupedRecent.length === 0 ? (
               <p className="text-[12.5px] text-mut">Recorded study playback and external launches appear here.</p>
             ) : (
-              <ul className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
-                {recentRecords.map((r) => (
-                  <li key={r.id} className="rounded-lg border border-line px-3 py-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12.5px] font-semibold truncate">{r.videoTitle || r.sourceName}</span>
-                      <span className="font-mono text-[11.5px] font-bold tabular shrink-0">
-                        {r.classification === "UNVERIFIED" && r.durationMs === 0 ? "Opened" : fmtDur(r.durationMs)}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-mut">
-                      <span>{r.classification} {r.verified ? "· verified" : "· unverified"}</span>
-                      <span className="font-mono">{fmtTime(r.startedAt)}</span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+              <ActivityGroupList groups={groupedRecent} maxHeightClass="max-h-[340px]" />
             )}
           </section>
         </div>
@@ -1199,29 +1314,16 @@ function AnalyticsTab() {
 
       {activityRecords.length > 0 && (
         <section className="card p-5 space-y-3">
-          <h2 className="font-display font-bold text-[16px]">Activity Log</h2>
-          <ul className="divide-y divide-line max-h-[300px] overflow-y-auto">
-            {activityRecords.slice(0, 25).map((r) => (
-              <li key={r.id} className="py-2.5 flex items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <p className="text-[13px] font-semibold truncate">{r.videoTitle || r.sourceName}</p>
-                  <p className="text-[11px] text-mut font-mono">
-                    {fmtDate(r.startedAt)} · {fmtTime(r.startedAt)} · {r.classification}
-                    {r.verified ? " · verified" : " · unverified"}
-                  </p>
-                </div>
-                <span className="font-mono text-[12.5px] font-bold tabular shrink-0">{fmtDur(r.durationMs)}</span>
-                <button
-                  type="button"
-                  className="icon-btn h-8 w-8 hover:text-danger shrink-0"
-                  onClick={() => void deleteActivityRecord(r.id)}
-                  aria-label="Delete activity record"
-                >
-                  <I n="trash" className="h-4 w-4" />
-                </button>
-              </li>
-            ))}
-          </ul>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h2 className="font-display font-bold text-[16px]">Activity Log</h2>
+            <span className="text-[11.5px] text-mut">Grouped by day &amp; source · expand for exact timestamps</span>
+          </div>
+          <ActivityGroupList
+            groups={groupActivityRecords(activityRecords).slice(0, 30)}
+            showDate
+            maxHeightClass="max-h-[420px]"
+            onDeleteRecord={(id) => void deleteActivityRecord(id)}
+          />
         </section>
       )}
     </div>
