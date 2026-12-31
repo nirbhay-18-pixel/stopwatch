@@ -14,6 +14,7 @@ export interface YTPlayer {
   getCurrentTime: () => number;
   getDuration: () => number;
   getVideoData: () => { video_id?: string; title?: string };
+  getIframe?: () => HTMLIFrameElement;
   destroy: () => void;
 }
 
@@ -83,8 +84,9 @@ export function loadYouTubeIframeAPI(): Promise<YTNamespace> {
       script.async = true;
       script.onerror = () => {
         window.clearTimeout(timeout);
+        script.remove();
         apiPromise = null;
-        reject(new Error("Couldn't load the YouTube Player API. Are you offline?"));
+        reject(new Error("Couldn't load the YouTube Player API. Are you offline or blocked by a content policy?"));
       };
       document.head.appendChild(script);
     }

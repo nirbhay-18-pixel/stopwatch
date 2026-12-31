@@ -17,6 +17,7 @@ import {
 import { defaultGarden } from "../garden";
 import { emptyTombstones, mergeSnapshots, type SyncSnapshot } from "../sync";
 import migration005 from "../../../supabase/migrations/005_study_activity.sql?raw";
+import vercelConfig from "../../../vercel.json?raw";
 
 const T0 = new Date(2026, 11, 31, 10, 0, 0).getTime();
 
@@ -208,5 +209,17 @@ describe("cross-device sync & migration 005", () => {
     expect(migration005).toMatch(/REVOKE ALL ON TABLE public\.%I FROM PUBLIC, anon/);
     expect(migration005).toMatch(/auth\.uid\(\) = user_id/);
     expect(migration005).toMatch(/CHECK \(NOT verified OR classification = 'PRODUCTIVE'\)/);
+  });
+
+  it("vercel.json CSP allows the official YouTube IFrame Player API and embeds", () => {
+    const cfg = JSON.parse(vercelConfig) as {
+      headers: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
+    };
+    const root = cfg.headers.find((h) => h.source === "/(.*)");
+    const csp = root?.headers.find((h) => h.key === "Content-Security-Policy")?.value ?? "";
+    expect(csp).toMatch(/script-src[^;]*https:\/\/www\.youtube\.com/);
+    expect(csp).toMatch(/frame-src[^;]*https:\/\/www\.youtube\.com/);
+    expect(csp).not.toMatch(/frame-src\s+'none'/);
+    expect(csp).toMatch(/frame-ancestors\s+'none'/);
   });
 });

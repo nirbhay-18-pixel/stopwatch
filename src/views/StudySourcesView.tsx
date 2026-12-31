@@ -210,9 +210,11 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
     });
   }, [recordActivity, ytSource]);
 
-  /* Keep latest flush in a ref for unload & destroy cleanup. */
+  /* Keep latest flush and video ID in refs for unload, destroy, and YT event callbacks. */
   const flushRef = useRef(flushSegment);
   flushRef.current = flushSegment;
+  const loadedVideoIdRef = useRef<string | null>(loadedVideoId);
+  loadedVideoIdRef.current = loadedVideoId;
 
   /* Transition active segment whenever decision state or video changes. */
   useEffect(() => {
@@ -374,17 +376,37 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
           videoId: loadedVideoId,
           width: "100%",
           height: "100%",
-          playerVars: { rel: 0, modestbranding: 1, playsinline: 1 },
+          playerVars: {
+            rel: 0,
+            modestbranding: 1,
+            playsinline: 1,
+            enablejsapi: 1,
+            origin: window.location.origin,
+          },
           events: {
-            onReady: () => {
-              if (!cancelled) setYtReady(true);
+            onReady: (ev) => {
+              if (cancelled) return;
+              try {
+                const iframe = ev.target.getIframe?.();
+                if (iframe) {
+                  iframe.setAttribute(
+                    "allow",
+                    "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share",
+                  );
+                  iframe.setAttribute("allowfullscreen", "true");
+                  iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+                }
+              } catch {
+                /* ignore */
+              }
+              setYtReady(true);
             },
             onStateChange: (ev) => {
               if (cancelled) return;
               setYtState(ev.data);
               try {
                 const data = ev.target.getVideoData?.();
-                if (data?.video_id && data.video_id !== loadedVideoId) {
+                if (data?.video_id && data.video_id !== loadedVideoIdRef.current) {
                   void flushRef.current();
                   setLoadedVideoId(data.video_id);
                 }
