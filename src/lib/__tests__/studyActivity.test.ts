@@ -7,7 +7,9 @@ import {
   defaultStudyActivitySnapshot,
   defaultStudySources,
   extractYouTubeVideoId,
+  fmtVideoTime,
   groupActivityRecords,
+  isValidHttpUrl,
   isYouTubeActivitySession,
   makeApprovedVideo,
   mergeStudyActivitySnapshots,
@@ -16,6 +18,8 @@ import {
   sanitizeActivityRecord,
   sanitizeStudyActivitySnapshot,
   sourceTimeTotals,
+  todayVerifiedMsForVideo,
+  updateVideoProgressEntry,
   youtubeSessionId,
   type ActivityRecord,
 } from "../studyActivity";
@@ -453,5 +457,58 @@ describe("persistent YouTube player lifecycle across internal navigation", () =>
     )?.[0];
     expect(resumeBlock).toBeDefined();
     expect(resumeBlock).not.toMatch(/playVideo/);
+  });
+
+  it("keeps productive timer running when an approved started video is paused, and resumes playback position", () => {
+    const base = {
+      ytState: 2,
+      videoId: "ZKT3aaU1NiM",
+      isApprovedVideo: true,
+      youtubeEnabled: true,
+      tabHidden: false,
+      hiddenForMs: 0,
+      idleForMs: 0,
+      awaitingResumeConfirm: false,
+      rules: DEFAULT_ACTIVITY_RULES,
+    };
+
+    // Before playback ever starts, paused stays PAUSED.
+    expect(resolvePlaybackState(base).countsAsProductive).toBe(false);
+
+    // Once approved video has started, pausing video keeps productive timer running.
+    expect(resolvePlaybackState({ ...base, keepCountingWhenPaused: true })).toMatchObject({
+      state: "PRODUCTIVE",
+      countsAsProductive: true,
+    });
+
+    // Unapproved videos and idle timeout still pause/stop counting even with keepCountingWhenPaused.
+    expect(resolvePlaybackState({ ...base, isApprovedVideo: false, keepCountingWhenPaused: true }).countsAsProductive).toBe(false);
+    expect(resolvePlaybackState({ ...base, idleForMs: 120_000, keepCountingWhenPaused: true })).toMatchObject({
+      state: "IDLE",
+      countsAsProductive: false,
+    });
+
+    // Playback position saving & 15-minute resume.
+    const saved = updateVideoProgressEntry({}, "ZKT3aaU1NiM", 900.8, 3600, T0);
+    expect(saved["ZKT3aaU1NiM"]).toEqual({ seconds: 900, duration: 3600, updatedAt: T0 });
+    expect(fmtVideoTime(saved["ZKT3aaU1NiM"].seconds)).toBe("15:00");
+    expect(fmtVideoTime(4505)).toBe("1:15:05");
+
+    // Near/at completion clears saved position so next open starts from 0:00.
+    const completed = updateVideoProgressEntry(saved, "ZKT3aaU1NiM", 3598, 3600, T0 + 1000);
+    expect(completed["ZKT3aaU1NiM"]).toBeUndefined();
+
+    // Below 2 seconds does not save junk progress.
+    expect(updateVideoProgressEntry({}, "ZKT3aaU1NiM", 1.2, 3600, T0)).toEqual({});
+
+    // Today's verified ms for a video sums only matching verified PRODUCTIVE intervals from today.
+    const records: ActivityRecord[] = [
+      makeRec({ id: "r1", videoId: "ZKT3aaU1NiM", startedAt: T0, endedAt: T0 + 900_000, durationMs: 900_000 }),
+      makeRec({ id: "r2", videoId: "ZKT3aaU1NiM", startedAt: T0 + 1_000_000, endedAt: T0 + 1_015_000, durationMs: 15_000 }),
+      makeRec({ id: "r3", videoId: "ZKT3aaU1NiM", startedAt: T0 - 86_400_000, durationMs: 60_000 }),
+      makeRec({ id: "r4", videoId: "OTHER123456", startedAt: T0, durationMs: 40_000 }),
+      makeRec({ id: "r5", videoId: "ZKT3aaU1NiM", classification: "DISTRACTED", verified: false, startedAt: T0, durationMs: 30_000 }),
+    ];
+    expect(todayVerifiedMsForVideo(records, "ZKT3aaU1NiM", T0)).toBe(915_000);
   });
 });

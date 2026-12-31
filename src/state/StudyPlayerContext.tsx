@@ -30,17 +30,24 @@ import {
   type ReactNode,
 } from "react";
 import { useApp } from "./AppContext";
+import { useAuth } from "./AuthContext";
 import { useNav } from "./nav";
 import { I } from "../components/ui";
 import { fmtDur } from "../lib/core";
 import {
+  readVideoProgressMap,
   resolvePlaybackState,
+  todayVerifiedMsForVideo,
+  updateVideoProgressEntry,
+  videoProgressStorageKey,
+  writeVideoProgressMap,
   type ActivityState,
   type PlaybackDecision,
+  type VideoProgressMap,
 } from "../lib/studyActivity";
 import { loadYouTubeIframeAPI, type YTPlayer } from "../lib/youtubeApi";
 
-export type TrackingPauseReason = "navigation" | "tab-hidden" | null;
+export type TrackingPauseReason = "navigation" | "tab-hidden" | "manual" | null;
 
 interface SlotRect {
   top: number;
@@ -70,21 +77,26 @@ export interface StudyPlayerCtx {
   isPlaying: boolean;
   isApproved: boolean;
   /* Player controls */
-  loadVideo: (videoId: string, title?: string) => void;
+  loadVideo: (videoId: string, title?: string, opts?: { startFromZero?: boolean }) => void;
+  restartVideoFromStart: (videoId?: string) => void;
   playVideo: () => void;
   pauseVideo: () => void;
   togglePlayPause: () => void;
   closePlayer: () => void;
+  savedPositions: VideoProgressMap;
   /* Tracking state (independent from playback) */
   decision: PlaybackDecision;
   awaitingResumeConfirm: boolean;
   pauseReason: TrackingPauseReason;
   liveSegmentMs: number;
+  /** Exact double-count-proof timer display: today's saved verified ms + live unsaved segment ms. */
+  displayProductiveMs: number;
   sessionProductiveMs: number;
   sessionIdleMs: number;
   sessionDistractedMs: number;
   /* Tracking controls */
   flushSegment: () => Promise<void>;
+  pauseTracking: () => void;
   resumeTracking: () => void;
   dismissResumeBanner: () => void;
   /* Slot & mini-player coordination */
@@ -118,8 +130,10 @@ export function shouldPauseTrackingOnNav(args: {
 }
 
 export function StudyPlayerProvider({ children }: { children: ReactNode }) {
-  const { studySources, approvedVideos, activityRules, recordActivity } = useApp();
+  const { studySources, approvedVideos, activityRecords, activityRules, recordActivity } = useApp();
+  const { user } = useAuth();
   const { view, go } = useNav();
+  const progressKey = useMemo(() => videoProgressStorageKey(user?.id ?? null), [user?.id]);
 
   const ytSource = useMemo(() => studySources.find((s) => s.kind === "youtube") ?? null, [studySources]);
   const approvedIds = useMemo(
@@ -137,6 +151,13 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
   const [ytState, setYtState] = useState<number>(-1);
   const [ytReady, setYtReady] = useState(false);
   const [ytError, setYtError] = useState<string | null>(null);
+  const [savedPositions, setSavedPositions] = useState<VideoProgressMap>(() =>
+    readVideoProgressMap(videoProgressStorageKey(user?.id ?? null)),
+  );
+  const savedPositionsRef = useRef<VideoProgressMap>(savedPositions);
+  savedPositionsRef.current = savedPositions;
+  const pendingSeekRef = useRef<{ videoId: string; targetSeconds: number; startedAt: number } | null>(null);
+  const lastSavedSecRef = useRef<{ videoId: string; sec: number; at: number } | null>(null);
 
   /* Tracking state */
   const [tabHidden, setTabHidden] = useState(() => (typeof document !== "undefined" ? document.hidden : false));
@@ -156,11 +177,76 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
   const [miniCollapsed, setMiniCollapsed] = useState(false);
   const [workspaceFocusTick, setWorkspaceFocusTick] = useState(0);
 
+  const [trackingArmed, setTrackingArmed] = useState(false);
   const playerMountRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayer | null>(null);
   const segRef = useRef<ActiveSegment | null>(null);
   const trackingArmedRef = useRef(false);
   const prevDockedRef = useRef(false);
+
+  /* Persist exact YouTube playback position (guarded against initial 0s overwrite). */
+  const persistCurrentPosition = useCallback(
+    (force = false, overrideState?: number) => {
+      const vid = loadedVideoIdRef.current;
+      const p = playerRef.current;
+      if (!vid || !p) return;
+      const state = overrideState ?? ytStateRef.current;
+      if (state === 0) {
+        const next = updateVideoProgressEntry(savedPositionsRef.current, vid, 0, 0);
+        if (next !== savedPositionsRef.current) {
+          savedPositionsRef.current = next;
+          setSavedPositions(next);
+          writeVideoProgressMap(progressKey, next);
+        }
+        lastSavedSecRef.current = null;
+        return;
+      }
+      if (!force && state !== 1 && state !== 2 && state !== 3) return;
+      let sec = 0;
+      let dur = 0;
+      try {
+        sec = Number(p.getCurrentTime?.() ?? 0);
+        dur = Number(p.getDuration?.() ?? 0);
+      } catch {
+        return;
+      }
+      if (!Number.isFinite(sec)) return;
+
+      /* Guard: do not wipe a saved 15:00 position with YouTube's initial 0s frame before seek settles. */
+      const pending = pendingSeekRef.current;
+      if (pending && pending.videoId === vid) {
+        if (sec >= Math.max(2, pending.targetSeconds - 5)) {
+          pendingSeekRef.current = null;
+        } else if (Date.now() - pending.startedAt < 5000) {
+          return;
+        } else {
+          pendingSeekRef.current = null;
+        }
+      }
+
+      const last = lastSavedSecRef.current;
+      const now = Date.now();
+      if (
+        !force &&
+        last &&
+        last.videoId === vid &&
+        Math.abs(Math.floor(sec) - last.sec) < 2 &&
+        now - last.at < 5000
+      ) {
+        return;
+      }
+      const next = updateVideoProgressEntry(savedPositionsRef.current, vid, sec, dur, now);
+      if (next !== savedPositionsRef.current) {
+        savedPositionsRef.current = next;
+        setSavedPositions(next);
+        writeVideoProgressMap(progressKey, next);
+      }
+      lastSavedSecRef.current = { videoId: vid, sec: Math.floor(sec), at: now };
+    },
+    [progressKey],
+  );
+  const persistPositionRef = useRef(persistCurrentPosition);
+  persistPositionRef.current = persistCurrentPosition;
 
   const isDocked = view === "sources" && slotEl !== null;
   const isApproved = Boolean(loadedVideoId && approvedIds.has(loadedVideoId));
@@ -233,6 +319,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       idleForMs,
       awaitingResumeConfirm,
       rules: activityRules,
+      keepCountingWhenPaused: isApproved && trackingArmed,
     });
   }, [
     isDocked,
@@ -245,12 +332,14 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
     idleForMs,
     awaitingResumeConfirm,
     activityRules,
+    trackingArmed,
   ]);
 
   /* Track when productive/active tracking was armed for the current video. */
   useEffect(() => {
     if (decision.state === "PRODUCTIVE") {
       trackingArmedRef.current = true;
+      setTrackingArmed(true);
     }
   }, [decision.state]);
 
@@ -327,10 +416,14 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
   }, [decision.state, loadedVideoId, loadedTitle, videoTitleById]);
 
   /* 1-second wall-clock ticker for exact active segment deltas. */
+  /* 1-second wall-clock ticker for exact active segment deltas & playback position saving. */
   useEffect(() => {
     const id = window.setInterval(() => {
       const now = Date.now();
       setClockNow(now);
+      if (loadedVideoIdRef.current && ytStateRef.current === 1) {
+        persistPositionRef.current(false);
+      }
       const seg = segRef.current;
       if (!seg) return;
       const delta = Math.max(0, Math.min(now - seg.lastTickAt, 5_000));
@@ -376,6 +469,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       const hidden = document.hidden;
       setTabHidden(hidden);
       if (hidden) {
+        persistPositionRef.current(true);
         setHiddenAt(Date.now());
       } else {
         const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
@@ -396,13 +490,18 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
     return () => document.removeEventListener("visibilitychange", onVis);
   }, [activityRules.autoPause, activityRules.confirmResume, activityRules.gracePeriodSec, hiddenAt]);
 
-  /* Flush any active segment cleanly before browser tab closes or refreshes. */
+  /* Flush active segment & save exact playback timestamp before tab close or refresh. */
   useEffect(() => {
-    const onBeforeUnload = () => {
+    const onSaveBeforeExit = () => {
+      persistPositionRef.current(true);
       void flushRef.current();
     };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("beforeunload", onSaveBeforeExit);
+    window.addEventListener("pagehide", onSaveBeforeExit);
+    return () => {
+      window.removeEventListener("beforeunload", onSaveBeforeExit);
+      window.removeEventListener("pagehide", onSaveBeforeExit);
+    };
   }, []);
 
   /* Mount ONE persistent YouTube IFrame Player on first video load.
@@ -416,12 +515,26 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       try {
         const currentVid = playerRef.current.getVideoData?.()?.video_id;
         if (currentVid !== loadedVideoId) {
-          playerRef.current.loadVideoById(loadedVideoId);
+          const savedSec = savedPositionsRef.current[loadedVideoId]?.seconds ?? 0;
+          if (savedSec >= 2) {
+            pendingSeekRef.current = { videoId: loadedVideoId, targetSeconds: savedSec, startedAt: Date.now() };
+            playerRef.current.loadVideoById({ videoId: loadedVideoId, startSeconds: savedSec });
+          } else {
+            pendingSeekRef.current = null;
+            playerRef.current.loadVideoById(loadedVideoId);
+          }
         }
       } catch {
         /* ignore */
       }
       return;
+    }
+
+    const initialStartSec = savedPositionsRef.current[loadedVideoId]?.seconds ?? 0;
+    if (initialStartSec >= 2) {
+      pendingSeekRef.current = { videoId: loadedVideoId, targetSeconds: initialStartSec, startedAt: Date.now() };
+    } else {
+      pendingSeekRef.current = null;
     }
 
     loadYouTubeIframeAPI()
@@ -437,6 +550,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
             playsinline: 1,
             enablejsapi: 1,
             origin: window.location.origin,
+            ...(initialStartSec >= 2 ? { start: initialStartSec } : {}),
           },
           events: {
             onReady: (ev) => {
@@ -451,6 +565,11 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
                   iframe.setAttribute("allowfullscreen", "true");
                   iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
                 }
+                const target = pendingSeekRef.current;
+                if (target && target.videoId === loadedVideoIdRef.current && target.targetSeconds >= 2) {
+                  const cur = Number(ev.target.getCurrentTime?.() ?? 0);
+                  if (cur < 2) ev.target.seekTo?.(target.targetSeconds, true);
+                }
               } catch {
                 /* ignore */
               }
@@ -462,6 +581,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
               try {
                 const data = ev.target.getVideoData?.();
                 if (data?.video_id && data.video_id !== loadedVideoIdRef.current) {
+                  persistPositionRef.current(true);
                   void flushRef.current();
                   setLoadedVideoId(data.video_id);
                 }
@@ -469,6 +589,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
               } catch {
                 /* ignore */
               }
+              persistPositionRef.current(true, ev.data);
             },
             onError: () => {
               if (!cancelled) setYtError("This YouTube video cannot be embedded or failed to load.");
@@ -488,6 +609,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
   /* Destroy the player ONLY if the entire provider unmounts (e.g. account switch / sign-out). */
   useEffect(() => {
     return () => {
+      persistPositionRef.current(true);
       void flushRef.current();
       try {
         playerRef.current?.destroy();
@@ -551,11 +673,23 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
 
   /* Player controls */
   const loadVideo = useCallback(
-    (videoId: string, title = "") => {
+    (videoId: string, title = "", opts?: { startFromZero?: boolean }) => {
+      if (loadedVideoIdRef.current) {
+        persistPositionRef.current(true);
+      }
       if (loadedVideoIdRef.current && loadedVideoIdRef.current !== videoId) {
         void flushRef.current();
       }
+      if (opts?.startFromZero) {
+        const next = updateVideoProgressEntry(savedPositionsRef.current, videoId, 0, 0);
+        savedPositionsRef.current = next;
+        setSavedPositions(next);
+        writeVideoProgressMap(progressKey, next);
+        pendingSeekRef.current = null;
+        lastSavedSecRef.current = null;
+      }
       trackingArmedRef.current = false;
+      setTrackingArmed(false);
       setAwaitingResumeConfirm(false);
       setPauseReason(null);
       setYtError(null);
@@ -565,7 +699,28 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       setYtState(-1);
       setLastInteractionAt(Date.now());
     },
-    [videoTitleById],
+    [progressKey, videoTitleById],
+  );
+
+  const restartVideoFromStart = useCallback(
+    (videoId?: string) => {
+      const target = videoId ?? loadedVideoIdRef.current;
+      if (!target) return;
+      const next = updateVideoProgressEntry(savedPositionsRef.current, target, 0, 0);
+      savedPositionsRef.current = next;
+      setSavedPositions(next);
+      writeVideoProgressMap(progressKey, next);
+      pendingSeekRef.current = null;
+      lastSavedSecRef.current = null;
+      if (loadedVideoIdRef.current === target && playerRef.current) {
+        try {
+          playerRef.current.seekTo?.(0, true);
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+    [progressKey],
   );
 
   const playVideo = useCallback(() => {
@@ -590,8 +745,10 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
   }, [pauseVideo, playVideo]);
 
   const closePlayer = useCallback(() => {
+    persistPositionRef.current(true);
     void flushRef.current();
     trackingArmedRef.current = false;
+    setTrackingArmed(false);
     try {
       playerRef.current?.destroy();
     } catch {
@@ -606,6 +763,13 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
     setAwaitingResumeConfirm(false);
     setPauseReason(null);
     setMiniCollapsed(false);
+  }, []);
+
+  /* Manual tracking pause (independent from YouTube playback). */
+  const pauseTracking = useCallback(() => {
+    void flushRef.current();
+    setAwaitingResumeConfirm(true);
+    setPauseReason("manual");
   }, []);
 
   /* Manual tracking resume: NEVER force-plays a paused video.
@@ -630,6 +794,14 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
     go("sources");
   }, [go]);
 
+  const todaySavedVideoMs = useMemo(
+    () => todayVerifiedMsForVideo(activityRecords, loadedVideoId),
+    [activityRecords, loadedVideoId],
+  );
+  const displayProductiveMs = loadedVideoId
+    ? todaySavedVideoMs + (decision.state === "PRODUCTIVE" ? liveSegmentMs : 0)
+    : sessionProductiveMs;
+
   const value = useMemo<StudyPlayerCtx>(
     () => ({
       loadedVideoId,
@@ -640,18 +812,22 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       isPlaying,
       isApproved,
       loadVideo,
+      restartVideoFromStart,
       playVideo,
       pauseVideo,
       togglePlayPause,
       closePlayer,
+      savedPositions,
       decision,
       awaitingResumeConfirm,
       pauseReason,
       liveSegmentMs,
+      displayProductiveMs,
       sessionProductiveMs,
       sessionIdleMs,
       sessionDistractedMs,
       flushSegment,
+      pauseTracking,
       resumeTracking,
       dismissResumeBanner,
       registerWorkspaceSlot,
@@ -669,18 +845,22 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       isPlaying,
       isApproved,
       loadVideo,
+      restartVideoFromStart,
       playVideo,
       pauseVideo,
       togglePlayPause,
       closePlayer,
+      savedPositions,
       decision,
       awaitingResumeConfirm,
       pauseReason,
       liveSegmentMs,
+      displayProductiveMs,
       sessionProductiveMs,
       sessionIdleMs,
       sessionDistractedMs,
       flushSegment,
+      pauseTracking,
       resumeTracking,
       dismissResumeBanner,
       registerWorkspaceSlot,
@@ -754,8 +934,8 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
                   }`}
                 />
                 {isPlaying ? "Playing" : ytState === 3 ? "Buffering" : "Paused"} · Tracking paused
-                {sessionProductiveMs >= 1000 && (
-                  <span className="font-mono">({fmtDur(sessionProductiveMs)})</span>
+                {displayProductiveMs >= 1000 && (
+                  <span className="font-mono">({fmtDur(displayProductiveMs)})</span>
                 )}
               </p>
             </div>

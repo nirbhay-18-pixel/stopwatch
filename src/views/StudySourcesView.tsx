@@ -17,6 +17,7 @@ import { fmtClock, fmtDate, fmtDur, fmtTime } from "../lib/core";
 import {
   computeActivityAnalytics,
   extractYouTubeVideoId,
+  fmtVideoTime,
   groupActivityRecords,
   isValidHttpUrl,
   sourceTimeTotals,
@@ -250,15 +251,18 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
     isPlaying,
     isApproved,
     loadVideo,
+    restartVideoFromStart,
     closePlayer,
+    savedPositions,
     decision,
     awaitingResumeConfirm,
     pauseReason,
     liveSegmentMs,
-    sessionProductiveMs,
+    displayProductiveMs,
     sessionIdleMs,
     sessionDistractedMs,
     flushSegment,
+    pauseTracking,
     resumeTracking,
     registerWorkspaceSlot,
   } = useStudyPlayer();
@@ -338,7 +342,7 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
             <div className="text-right">
               <p className="tick-label">Verified productive</p>
               <p className="font-mono font-extrabold text-[26px] tabular leading-none text-pine">
-                {fmtClock(sessionProductiveMs)}
+                {fmtClock(displayProductiveMs)}
               </p>
             </div>
             {sessionDistractedMs > 0 && (
@@ -357,6 +361,11 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
                 </p>
               </div>
             )}
+            {decision.state === "PRODUCTIVE" && (
+              <Btn size="sm" variant="outline" icon="pause" onClick={pauseTracking}>
+                Pause timer
+              </Btn>
+            )}
             {liveSegmentMs >= 1000 && (
               <Btn size="sm" variant="outline" icon="stop" onClick={() => void flushSegment()}>
                 Save segment
@@ -368,11 +377,13 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
         {awaitingResumeConfirm && (
           <div className="mt-3 rounded-xl border border-study/40 bg-study/10 p-3 flex flex-wrap items-center justify-between gap-3" role="status">
             <p className="text-[13px] font-semibold">
-              {pauseReason === "navigation"
-                ? isPlaying
-                  ? "Productive tracking paused while you visited another section — your video kept playing. Resume tracking when you're ready."
-                  : "Productive tracking paused while you visited another section. Resume tracking when ready (counting starts only while playing)."
-                : "Welcome back — productive tracking paused while you were away. Click Resume tracking when ready."}
+              {pauseReason === "manual"
+                ? "Productive timer is paused. Click Resume tracking when you're ready."
+                : pauseReason === "navigation"
+                  ? isPlaying
+                    ? "Productive tracking paused while you visited another section — your video kept playing. Resume tracking when you're ready."
+                    : "Productive tracking paused while you visited another section. Resume tracking when ready."
+                  : "Welcome back — productive tracking paused while you were away. Click Resume tracking when ready."}
             </p>
             <div className="flex gap-2">
               <Btn size="sm" variant="primary" icon="play" onClick={resumeTracking}>
@@ -452,12 +463,23 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-mut">
                 <p>
                   Video ID <span className="font-mono font-bold text-ink">{loadedVideoId}</span> ·{" "}
-                  {ytReady ? (isApproved ? "Approved for verified study time" : "Not approved (distracted if playing)") : "Loading player…"} ·{" "}
-                  Keeps playing in mini-player when you switch tabs.
+                  {ytReady ? (isApproved ? "Approved for verified study time" : "Not approved (distracted if playing)") : "Loading player…"}
+                  {savedPositions[loadedVideoId] && (
+                    <>
+                      {" "}· <span className="font-mono font-semibold text-pine">Resumes at {fmtVideoTime(savedPositions[loadedVideoId].seconds)}</span>
+                    </>
+                  )}
                 </p>
-                <Btn size="sm" variant="ghost" icon="x" onClick={closePlayer}>
-                  Close player
-                </Btn>
+                <div className="flex items-center gap-1">
+                  {savedPositions[loadedVideoId] && (
+                    <Btn size="sm" variant="ghost" icon="rotate" onClick={() => restartVideoFromStart(loadedVideoId)}>
+                      Start over
+                    </Btn>
+                  )}
+                  <Btn size="sm" variant="ghost" icon="x" onClick={closePlayer}>
+                    Close player
+                  </Btn>
+                </div>
               </div>
             )}
           </section>
@@ -526,6 +548,7 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
               <ul className="space-y-2 max-h-[280px] overflow-y-auto pr-1">
                 {approvedList.map((v) => {
                   const active = loadedVideoId === v.videoId;
+                  const saved = savedPositions[v.videoId];
                   return (
                     <li key={v.id}>
                       <button
@@ -538,6 +561,11 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
                         <p className="text-[13px] font-bold truncate">{v.title}</p>
                         <p className="text-[11px] text-mut mt-0.5 truncate">
                           {v.subject} · <span className="font-mono">{v.videoId}</span>
+                          {saved && (
+                            <span className="ml-1.5 font-mono font-semibold text-pine">
+                              · {fmtVideoTime(saved.seconds)}
+                            </span>
+                          )}
                         </p>
                       </button>
                     </li>

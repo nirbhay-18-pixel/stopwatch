@@ -267,6 +267,8 @@ export interface PlaybackContext {
   idleForMs: number;
   awaitingResumeConfirm: boolean;
   rules: ActivityRules;
+  /** Keep counting productive time when an already-started approved video is paused (e.g. notes/practice). */
+  keepCountingWhenPaused?: boolean;
 }
 
 export interface PlaybackDecision {
@@ -295,6 +297,16 @@ export function resolvePlaybackState(ctx: PlaybackContext): PlaybackDecision {
     return { state: "PAUSED", countsAsProductive: false, reason: "Video ended." };
   }
   if (ctx.ytState === 2) {
+    if (ctx.keepCountingWhenPaused && ctx.isApprovedVideo) {
+      if (ctx.rules.autoPause && ctx.idleForMs >= ctx.rules.idleTimeoutSec * 1000) {
+        return { state: "IDLE", countsAsProductive: false, reason: "No recent interaction — marked idle." };
+      }
+      return {
+        state: "PRODUCTIVE",
+        countsAsProductive: true,
+        reason: "Video paused — productive timer continues for notes & practice.",
+      };
+    }
     return { state: "PAUSED", countsAsProductive: false, reason: "Video paused." };
   }
   if (ctx.ytState !== 1) {
@@ -899,4 +911,112 @@ export function collectYouTubeSessionUpserts(
     if (!sameStats) upserts.push(built);
   }
   return upserts;
+}
+
+/* ------------------ persistent YouTube playback resume ------------------- */
+
+export interface VideoProgressEntry {
+  seconds: number;
+  duration: number;
+  updatedAt: number;
+}
+
+export type VideoProgressMap = Record<string, VideoProgressEntry>;
+
+export function videoProgressStorageKey(userId: string | null | undefined): string {
+  return `mytimer.yt.progress.v1.${userId ?? "guest"}`;
+}
+
+export function readVideoProgressMap(storageKey: string): VideoProgressMap {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: VideoProgressMap = {};
+    for (const [vid, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!YT_ID_RE.test(vid) || !val || typeof val !== "object") continue;
+      const o = val as Record<string, unknown>;
+      const seconds = Number(o.seconds);
+      const duration = Number(o.duration);
+      const updatedAt = Number(o.updatedAt);
+      if (Number.isFinite(seconds) && seconds >= 2) {
+        out[vid] = {
+          seconds: Math.floor(seconds),
+          duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0,
+          updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : 0,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeVideoProgressMap(storageKey: string, map: VideoProgressMap): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(map));
+  } catch {
+    /* ignore quota/private-mode errors */
+  }
+}
+
+/**
+ * Pure update helper for saved YouTube playback positions.
+ * Clears progress when the video is near/at completion or below 2 seconds.
+ */
+export function updateVideoProgressEntry(
+  prev: VideoProgressMap,
+  videoId: string,
+  seconds: number,
+  duration = 0,
+  now = Date.now(),
+): VideoProgressMap {
+  if (!YT_ID_RE.test(videoId) || !Number.isFinite(seconds)) return prev;
+  const sec = Math.floor(seconds);
+  const finished = duration > 0 && sec >= Math.max(2, Math.floor(duration) - 5);
+  if (sec < 2 || finished) {
+    if (!(videoId in prev)) return prev;
+    const next = { ...prev };
+    delete next[videoId];
+    return next;
+  }
+  return {
+    ...prev,
+    [videoId]: {
+      seconds: sec,
+      duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0,
+      updatedAt: now,
+    },
+  };
+}
+
+/** Format seconds into m:ss or h:mm:ss for compact resume badges. */
+export function fmtVideoTime(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(rem)}` : `${m}:${pad(rem)}`;
+}
+
+/** Total verified PRODUCTIVE ms already recorded today for a specific YouTube video ID. */
+export function todayVerifiedMsForVideo(
+  records: ActivityRecord[],
+  videoId: string | null | undefined,
+  now = Date.now(),
+): number {
+  if (!videoId) return 0;
+  const dk = dayKey(now);
+  let total = 0;
+  for (const r of records) {
+    if (r.sourceKind !== "youtube" || r.videoId !== videoId) continue;
+    if (!r.verified || r.classification !== "PRODUCTIVE") continue;
+    if (dayKey(r.startedAt) === dk) total += Math.max(0, r.durationMs);
+  }
+  return total;
 }
