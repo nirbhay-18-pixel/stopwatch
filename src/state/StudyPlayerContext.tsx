@@ -35,7 +35,6 @@ import { useNav } from "./nav";
 import { I } from "../components/ui";
 import { fmtDur } from "../lib/core";
 import {
-  fmtVideoTime,
   readVideoProgressMap,
   resolvePlaybackState,
   updateVideoProgressEntry,
@@ -67,8 +66,6 @@ interface ActiveSegment {
   videoTitle: string;
 }
 
-const PLAYBACK_RATES = [1, 1.25, 1.5, 1.75, 2, 0.75] as const;
-
 export interface StudyPlayerCtx {
   /* Player state (independent from timer) */
   loadedVideoId: string | null;
@@ -78,22 +75,12 @@ export interface StudyPlayerCtx {
   ytError: string | null;
   isPlaying: boolean;
   isApproved: boolean;
-  currentTimeSec: number;
-  durationSec: number;
-  isMuted: boolean;
-  playbackRate: number;
-  isFullscreen: boolean;
   /* Player controls */
   loadVideo: (videoId: string, title?: string, opts?: { startFromZero?: boolean }) => void;
   restartVideoFromStart: (videoId?: string) => void;
   playVideo: () => void;
   pauseVideo: () => void;
   togglePlayPause: () => void;
-  seekTo: (seconds: number) => void;
-  skipBy: (deltaSec: number) => void;
-  toggleMute: () => void;
-  cyclePlaybackRate: () => void;
-  toggleFullscreen: () => void;
   closePlayer: () => void;
   savedPositions: VideoProgressMap;
   /* Tracking state (independent from playback) */
@@ -163,11 +150,6 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
   const [ytState, setYtState] = useState<number>(-1);
   const [ytReady, setYtReady] = useState(false);
   const [ytError, setYtError] = useState<string | null>(null);
-  const [currentTimeSec, setCurrentTimeSec] = useState(0);
-  const [durationSec, setDurationSec] = useState(0);
-  const [isMuted, setIsMuted] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState(1);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [savedPositions, setSavedPositions] = useState<VideoProgressMap>(() =>
     readVideoProgressMap(videoProgressStorageKey(user?.id ?? null)),
   );
@@ -194,38 +176,11 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
   const [miniCollapsed, setMiniCollapsed] = useState(false);
   const [workspaceFocusTick, setWorkspaceFocusTick] = useState(0);
 
-  const playerHostRef = useRef<HTMLDivElement | null>(null);
   const playerMountRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayer | null>(null);
   const segRef = useRef<ActiveSegment | null>(null);
   const trackingArmedRef = useRef(false);
   const prevDockedRef = useRef(false);
-
-  /* Track fullscreen changes triggered via button or Escape key. */
-  useEffect(() => {
-    const onFs = () => setIsFullscreen(document.fullscreenElement === playerHostRef.current);
-    document.addEventListener("fullscreenchange", onFs);
-    return () => document.removeEventListener("fullscreenchange", onFs);
-  }, []);
-
-  /* Read live player telemetry (position, duration, mute, speed) without reloading. */
-  const syncPlayerTelemetry = useCallback(() => {
-    const p = playerRef.current;
-    if (!p || !loadedVideoIdRef.current) return;
-    try {
-      const t = Number(p.getCurrentTime?.() ?? NaN);
-      if (Number.isFinite(t) && t >= 0) setCurrentTimeSec(t);
-      const d = Number(p.getDuration?.() ?? NaN);
-      if (Number.isFinite(d) && d > 0) setDurationSec(d);
-      if (typeof p.isMuted === "function") setIsMuted(Boolean(p.isMuted()));
-      if (typeof p.getPlaybackRate === "function") {
-        const r = Number(p.getPlaybackRate());
-        if (Number.isFinite(r) && r > 0) setPlaybackRate(r);
-      }
-    } catch {
-      /* ignore */
-    }
-  }, []);
 
   /* Persist exact YouTube playback position (guarded against initial 0s overwrite). */
   const persistCurrentPosition = useCallback(
@@ -362,7 +317,6 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       idleForMs,
       awaitingResumeConfirm,
       rules: activityRules,
-      /* Timer state strictly follows actual video playback: paused video = paused timer. */
       keepCountingWhenPaused: false,
     });
   }, [
@@ -457,16 +411,23 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [decision.state, loadedVideoId, loadedTitle, videoTitleById]);
 
-  /* 1-second wall-clock ticker for exact active segment deltas, telemetry & playback position saving. */
+  /* 1-second wall-clock ticker for exact active segment deltas, real player-state sync & position saving. */
   useEffect(() => {
     const id = window.setInterval(() => {
       const now = Date.now();
       setClockNow(now);
-      if (loadedVideoIdRef.current) {
+      if (loadedVideoIdRef.current && playerRef.current) {
+        try {
+          const liveState = playerRef.current.getPlayerState?.();
+          if (typeof liveState === "number" && Number.isFinite(liveState) && liveState !== ytStateRef.current) {
+            setYtState(liveState);
+          }
+        } catch {
+          /* ignore */
+        }
         if (ytStateRef.current === 1) {
           persistPositionRef.current(false);
         }
-        syncPlayerTelemetry();
       }
       const seg = segRef.current;
       if (!seg) return;
@@ -487,7 +448,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [syncPlayerTelemetry]);
+  }, []);
 
   /* User interaction listeners for idle timeout (no keystroke content recorded). */
   useEffect(() => {
@@ -589,10 +550,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
           width: "100%",
           height: "100%",
           playerVars: {
-            controls: 0,
-            fs: 0,
-            iv_load_policy: 3,
-            disablekb: 1,
+            controls: 1,
             rel: 0,
             playsinline: 1,
             enablejsapi: 1,
@@ -621,7 +579,6 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
                 /* ignore */
               }
               setYtReady(true);
-              syncPlayerTelemetry();
             },
             onStateChange: (ev) => {
               if (cancelled) return;
@@ -638,7 +595,6 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
                 /* ignore */
               }
               persistPositionRef.current(true, ev.data);
-              syncPlayerTelemetry();
             },
             onError: () => {
               if (!cancelled) setYtError("This YouTube video cannot be embedded or failed to load.");
@@ -739,9 +695,6 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       }
       trackingArmedRef.current = false;
       if (loadedVideoIdRef.current !== videoId) {
-        const nextSaved = opts?.startFromZero ? 0 : (savedPositionsRef.current[videoId]?.seconds ?? 0);
-        setCurrentTimeSec(nextSaved);
-        setDurationSec(savedPositionsRef.current[videoId]?.duration ?? 0);
         setSessionProductiveMs(0);
         setSessionIdleMs(0);
         setSessionDistractedMs(0);
@@ -772,7 +725,6 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       if (loadedVideoIdRef.current === target && playerRef.current) {
         try {
           playerRef.current.seekTo?.(0, true);
-          setCurrentTimeSec(0);
         } catch {
           /* ignore */
         }
@@ -802,88 +754,10 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
     else playVideo();
   }, [pauseVideo, playVideo]);
 
-  const seekTo = useCallback(
-    (seconds: number) => {
-      const p = playerRef.current;
-      const vid = loadedVideoIdRef.current;
-      if (!p || !vid || !Number.isFinite(seconds)) return;
-      const dur = durationSec > 0 ? durationSec : Number(p.getDuration?.() ?? 0);
-      const clamped = dur > 0 ? Math.max(0, Math.min(seconds, dur)) : Math.max(0, seconds);
-      try {
-        p.seekTo?.(clamped, true);
-      } catch {
-        /* ignore */
-      }
-      setCurrentTimeSec(clamped);
-      pendingSeekRef.current = null;
-      const next = updateVideoProgressEntry(savedPositionsRef.current, vid, clamped, dur);
-      if (next !== savedPositionsRef.current) {
-        savedPositionsRef.current = next;
-        setSavedPositions(next);
-        writeVideoProgressMap(progressKey, next);
-      }
-    },
-    [durationSec, progressKey],
-  );
-
-  const skipBy = useCallback(
-    (deltaSec: number) => {
-      seekTo(currentTimeSec + deltaSec);
-    },
-    [currentTimeSec, seekTo],
-  );
-
-  const toggleMute = useCallback(() => {
-    const p = playerRef.current;
-    if (!p) return;
-    try {
-      const muted = typeof p.isMuted === "function" ? Boolean(p.isMuted()) : isMuted;
-      if (muted) {
-        p.unMute?.();
-        setIsMuted(false);
-      } else {
-        p.mute?.();
-        setIsMuted(true);
-      }
-    } catch {
-      /* ignore */
-    }
-  }, [isMuted]);
-
-  const cyclePlaybackRate = useCallback(() => {
-    const p = playerRef.current;
-    if (!p) return;
-    const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]);
-    const nextRate = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
-    try {
-      p.setPlaybackRate?.(nextRate);
-      setPlaybackRate(nextRate);
-    } catch {
-      /* ignore */
-    }
-  }, [playbackRate]);
-
-  const toggleFullscreen = useCallback(() => {
-    const host = playerHostRef.current;
-    if (!host) return;
-    if (document.fullscreenElement === host) {
-      void document.exitFullscreen?.().catch(() => {});
-    } else {
-      void host.requestFullscreen?.().catch(() => {});
-    }
-  }, []);
-
   const closePlayer = useCallback(() => {
     persistPositionRef.current(true);
     void flushRef.current();
-    if (document.fullscreenElement === playerHostRef.current) {
-      void document.exitFullscreen?.().catch(() => {});
-    }
     trackingArmedRef.current = false;
-    setCurrentTimeSec(0);
-    setDurationSec(0);
-    setIsMuted(false);
-    setPlaybackRate(1);
     setSessionProductiveMs(0);
     setSessionIdleMs(0);
     setSessionDistractedMs(0);
@@ -944,21 +818,11 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       ytError,
       isPlaying,
       isApproved,
-      currentTimeSec,
-      durationSec,
-      isMuted,
-      playbackRate,
-      isFullscreen,
       loadVideo,
       restartVideoFromStart,
       playVideo,
       pauseVideo,
       togglePlayPause,
-      seekTo,
-      skipBy,
-      toggleMute,
-      cyclePlaybackRate,
-      toggleFullscreen,
       closePlayer,
       savedPositions,
       decision,
@@ -987,21 +851,11 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       ytError,
       isPlaying,
       isApproved,
-      currentTimeSec,
-      durationSec,
-      isMuted,
-      playbackRate,
-      isFullscreen,
       loadVideo,
       restartVideoFromStart,
       playVideo,
       pauseVideo,
       togglePlayPause,
-      seekTo,
-      skipBy,
-      toggleMute,
-      cyclePlaybackRate,
-      toggleFullscreen,
       closePlayer,
       savedPositions,
       decision,
@@ -1033,21 +887,18 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
 
       {/* Single persistent YouTube player host — NEVER reparented or unmounted across routes. */}
       <div
-        ref={playerHostRef}
         aria-label={showMini ? "Persistent YouTube mini-player" : "YouTube study player"}
         className={
-          isFullscreen
-            ? "fixed inset-0 z-50 bg-black flex flex-col"
-            : showDocked
-              ? "fixed z-20 rounded-xl overflow-hidden bg-screen border border-line"
-              : showMini
-                ? miniCollapsed
-                  ? "fixed right-3 sm:right-5 bottom-[calc(76px+env(safe-area-inset-bottom))] md:bottom-5 z-30 w-[260px] rounded-xl border border-line bg-surface shadow-xl overflow-hidden"
-                  : "fixed right-3 sm:right-5 bottom-[calc(76px+env(safe-area-inset-bottom))] md:bottom-5 z-30 w-[272px] sm:w-[308px] rounded-xl border border-line bg-surface shadow-xl overflow-hidden"
-                : "fixed -left-[9999px] top-0 w-px h-px overflow-hidden pointer-events-none opacity-0"
+          showDocked
+            ? "fixed z-20 rounded-xl overflow-hidden bg-screen border border-line"
+            : showMini
+              ? miniCollapsed
+                ? "fixed right-3 sm:right-5 bottom-[calc(76px+env(safe-area-inset-bottom))] md:bottom-5 z-30 w-[260px] rounded-xl border border-line bg-surface shadow-xl overflow-hidden"
+                : "fixed right-3 sm:right-5 bottom-[calc(76px+env(safe-area-inset-bottom))] md:bottom-5 z-30 w-[272px] sm:w-[308px] rounded-xl border border-line bg-surface shadow-xl overflow-hidden"
+              : "fixed -left-[9999px] top-0 w-px h-px overflow-hidden pointer-events-none opacity-0"
         }
         style={
-          !isFullscreen && showDocked && slotRect
+          showDocked && slotRect
             ? {
                 top: `${slotRect.top}px`,
                 left: `${slotRect.left}px`,
@@ -1060,17 +911,15 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
         {/* Keep iframe container mounted & non-zero size when collapsed so playback continues smoothly. */}
         <div
           className={
-            isFullscreen
-              ? "flex-1 min-h-0 w-full bg-black relative"
-              : showDocked
-                ? "w-full h-full bg-screen relative"
-                : showMini && !miniCollapsed
-                  ? "w-full aspect-video bg-screen relative"
-                  : "w-px h-px overflow-hidden opacity-0 pointer-events-none absolute"
+            showDocked
+              ? "w-full h-full bg-screen relative"
+              : showMini && !miniCollapsed
+                ? "w-full aspect-video bg-screen relative"
+                : "w-px h-px overflow-hidden opacity-0 pointer-events-none absolute"
           }
         >
           <div ref={playerMountRef} className="w-full h-full" />
-          {ytError && (isFullscreen || showDocked || (showMini && !miniCollapsed)) && (
+          {ytError && (showDocked || (showMini && !miniCollapsed)) && (
             <div className="absolute inset-0 grid place-items-center p-4 bg-screen/95 text-center">
               <div className="max-w-xs space-y-1.5">
                 <I n="alert" className="h-5 w-5 text-danger mx-auto" />
@@ -1080,75 +929,8 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
           )}
         </div>
 
-        {/* Custom control bar shown inside fullscreen wrapper so external controls stay usable. */}
-        {isFullscreen && (
-          <div className="px-4 py-2.5 bg-zinc-950/95 border-t border-white/10 text-white flex items-center gap-3">
-            <button
-              type="button"
-              onClick={togglePlayPause}
-              className="h-9 w-9 rounded-lg bg-pine text-white grid place-items-center hover:opacity-90 shrink-0"
-              aria-label={isPlaying ? "Pause video" : "Play video"}
-            >
-              <I n={isPlaying ? "pause" : "play"} className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => skipBy(-10)}
-              className="px-2 h-8 rounded-md text-[11px] font-mono font-bold hover:bg-white/10 shrink-0"
-              aria-label="Back 10 seconds"
-            >
-              -10s
-            </button>
-            <input
-              type="range"
-              min={0}
-              max={Math.max(1, Math.floor(durationSec))}
-              step={1}
-              value={Math.min(Math.floor(currentTimeSec), Math.max(1, Math.floor(durationSec)))}
-              onChange={(e) => seekTo(Number(e.target.value))}
-              aria-label="Seek video"
-              className="flex-1 min-w-[100px] accent-[rgb(var(--pine))] cursor-pointer"
-            />
-            <span className="font-mono text-[11.5px] tabular text-white/80 shrink-0">
-              {fmtVideoTime(currentTimeSec)} / {fmtVideoTime(durationSec)}
-            </span>
-            <button
-              type="button"
-              onClick={() => skipBy(10)}
-              className="px-2 h-8 rounded-md text-[11px] font-mono font-bold hover:bg-white/10 shrink-0"
-              aria-label="Forward 10 seconds"
-            >
-              +10s
-            </button>
-            <button
-              type="button"
-              onClick={cyclePlaybackRate}
-              className="px-2 h-8 rounded-md text-[11px] font-mono font-bold hover:bg-white/10 shrink-0"
-              aria-label="Change playback speed"
-            >
-              {playbackRate}x
-            </button>
-            <button
-              type="button"
-              onClick={toggleMute}
-              className="px-2 h-8 rounded-md text-[11px] font-semibold hover:bg-white/10 shrink-0"
-              aria-label={isMuted ? "Unmute video" : "Mute video"}
-            >
-              {isMuted ? "Muted" : "Sound"}
-            </button>
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              className="px-2.5 h-8 rounded-md text-[11px] font-semibold bg-white/10 hover:bg-white/20 shrink-0"
-              aria-label="Exit fullscreen"
-            >
-              Exit
-            </button>
-          </div>
-        )}
-
         {/* Mini-player controls bar (only visible when navigated away from Workspace). */}
-        {!isFullscreen && showMini && (
+        {showMini && (
           <div className="px-3 py-2 flex items-center gap-2 border-t border-line/60 bg-surface">
             <div className="min-w-0 flex-1">
               <p className="text-[12px] font-bold truncate leading-tight">{displayTitle}</p>

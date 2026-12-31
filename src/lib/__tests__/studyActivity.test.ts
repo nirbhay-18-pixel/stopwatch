@@ -512,16 +512,15 @@ describe("persistent YouTube player lifecycle across internal navigation", () =>
     expect(todayVerifiedMsForVideo(records, "ZKT3aaU1NiM", T0)).toBe(915_000);
   });
 
-  it("uses controls=0, fs=0, iv_load_policy=3 and ties timer pause strictly to paused video state", () => {
-    expect(studyPlayerContextSource).toMatch(/controls:\s*0/);
-    expect(studyPlayerContextSource).toMatch(/fs:\s*0/);
-    expect(studyPlayerContextSource).toMatch(/iv_load_policy:\s*3/);
-    expect(studyPlayerContextSource).toMatch(/disablekb:\s*1/);
+  it("restores standard YouTube controls=1 embed without duplicate custom control bar and syncs pause strictly", () => {
+    expect(studyPlayerContextSource).toMatch(/controls:\s*1/);
+    expect(studyPlayerContextSource).toMatch(/enablejsapi:\s*1/);
+    expect(studyPlayerContextSource).toMatch(/playsinline:\s*1/);
     expect(studyPlayerContextSource).toMatch(/keepCountingWhenPaused:\s*false/);
+    expect(studyPlayerContextSource).not.toMatch(/controls:\s*0/);
     expect(studyPlayerContextSource).not.toMatch(/modestbranding/);
-    // External custom controls must exist in StudySourcesView.
-    expect(studySourcesViewSource).toMatch(/Custom video playback controls/);
-    expect(studySourcesViewSource).toMatch(/Seek video timeline/);
-    expect(studySourcesViewSource).toMatch(/toggleFullscreen/);
+    expect(studyPlayerContextSource).toMatch(/getPlayerState\?\.\(\)/);
+    expect(studySourcesViewSource).not.toMatch(/Custom video playback controls/);
+    expect(studySourcesViewSource).not.toMatch(/Seek video timeline/);
   });
 });
