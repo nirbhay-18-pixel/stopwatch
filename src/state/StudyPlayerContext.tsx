@@ -37,7 +37,6 @@ import { fmtDur } from "../lib/core";
 import {
   readVideoProgressMap,
   resolvePlaybackState,
-  todayVerifiedMsForVideo,
   updateVideoProgressEntry,
   videoProgressStorageKey,
   writeVideoProgressMap,
@@ -89,7 +88,7 @@ export interface StudyPlayerCtx {
   awaitingResumeConfirm: boolean;
   pauseReason: TrackingPauseReason;
   liveSegmentMs: number;
-  /** Exact double-count-proof timer display: today's saved verified ms + live unsaved segment ms. */
+  /** Current-session productive timer (always starts from 00:00:00 for a new session). */
   displayProductiveMs: number;
   sessionProductiveMs: number;
   sessionIdleMs: number;
@@ -130,7 +129,7 @@ export function shouldPauseTrackingOnNav(args: {
 }
 
 export function StudyPlayerProvider({ children }: { children: ReactNode }) {
-  const { studySources, approvedVideos, activityRecords, activityRules, recordActivity } = useApp();
+  const { studySources, approvedVideos, activityRules, recordActivity } = useApp();
   const { user } = useAuth();
   const { view, go } = useNav();
   const progressKey = useMemo(() => videoProgressStorageKey(user?.id ?? null), [user?.id]);
@@ -690,6 +689,12 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
       }
       trackingArmedRef.current = false;
       setTrackingArmed(false);
+      if (loadedVideoIdRef.current !== videoId) {
+        setSessionProductiveMs(0);
+        setSessionIdleMs(0);
+        setSessionDistractedMs(0);
+        setLiveSegmentMs(0);
+      }
       setAwaitingResumeConfirm(false);
       setPauseReason(null);
       setYtError(null);
@@ -749,6 +754,10 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
     void flushRef.current();
     trackingArmedRef.current = false;
     setTrackingArmed(false);
+    setSessionProductiveMs(0);
+    setSessionIdleMs(0);
+    setSessionDistractedMs(0);
+    setLiveSegmentMs(0);
     try {
       playerRef.current?.destroy();
     } catch {
@@ -794,13 +803,7 @@ export function StudyPlayerProvider({ children }: { children: ReactNode }) {
     go("sources");
   }, [go]);
 
-  const todaySavedVideoMs = useMemo(
-    () => todayVerifiedMsForVideo(activityRecords, loadedVideoId),
-    [activityRecords, loadedVideoId],
-  );
-  const displayProductiveMs = loadedVideoId
-    ? todaySavedVideoMs + (decision.state === "PRODUCTIVE" ? liveSegmentMs : 0)
-    : sessionProductiveMs;
+  const displayProductiveMs = sessionProductiveMs;
 
   const value = useMemo<StudyPlayerCtx>(
     () => ({
