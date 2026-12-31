@@ -239,15 +239,67 @@ describe("recovery, grace period and streak state machine", () => {
     near(tl.week.adjustedDailyMs, 69.5 / 5);
     expect(tl.week.adjustedDailyMs).toBeGreaterThan(12 * HOUR_MS);
     expect(tl.week.attainable).toBe(false);
+    expect(tl.week.statusLabel).toBe("Unachievable under current daily limit");
     expect(tl.week.cappedDailyMs).toBe(12 * HOUR_MS);
+    expect(tl.today.requiredMs).toBe(12 * HOUR_MS);
+    expect(tl.today.cappedByLimit).toBe(true);
+    expect(tl.week.remainingAchievableMs).toBe(5 * 12 * HOUR_MS);
     near(tl.week.achievableMs, 0.5 + 5 * 12);
     near(tl.week.shortfallMs, 70 - (0.5 + 5 * 12));
     expect(tl.week.onTrack).toBe(false);
     expect(tl.warning).not.toBeNull();
     expect(tl.warning!.level).toBe("high");
     expect(tl.warning!.code).toBe("unattainable_week");
+    expect(tl.warning!.title).toBe("Unachievable under current daily limit");
+    expect(tl.warning!.suggestedAction).toBe("Adjust weekly goal or extend the deadline.");
     expect(tl.warning!.body).toContain("12h");
     expect(tl.warning!.body).not.toContain("13h 54m");
+  });
+
+  it("handles the 70h / 12h cap / 69h 47m left / 4 days left example without suggesting 17h 27m", () => {
+    // Anchor prior week (Sun Jan 4) so the week of Mon Jan 5–Sun Jan 11 uses the full 70h target.
+    const sessions = [study(4, 10), makeSession(D(5, 9), 13 * 60_000)];
+    // Thursday Jan 8: 4 active days remaining (Thu, Fri, Sat, Sun)
+    const tl = buildGoalTimeline(sessions, DEFAULT_GOAL_CONFIG, D(8, 9));
+    expect(tl.week.targetMs).toBe(70 * HOUR_MS);
+    near(tl.week.remainingMs, 69 + 47 / 60);
+    expect(tl.week.activeDaysRemaining).toBe(4);
+    expect(tl.week.remainingAchievableMs).toBe(48 * HOUR_MS);
+    expect(tl.week.attainable).toBe(false);
+    expect(tl.week.statusLabel).toBe("Unachievable under current daily limit");
+    // Daily target MUST be capped at 12h, never 17h 27m
+    expect(tl.today.requiredMs).toBe(12 * HOUR_MS);
+    expect(tl.today.cappedByLimit).toBe(true);
+    expect(tl.week.cappedDailyMs).toBe(12 * HOUR_MS);
+    expect(tl.warning?.title).toBe("Unachievable under current daily limit");
+    expect(tl.warning?.suggestedAction).toBe("Adjust weekly goal or extend the deadline.");
+    expect(tl.warning?.body).not.toContain("17h 27m");
+
+    // Completing today's capped 12h marks today complete (never penalized for impossible excess)
+    const afterCappedDay = buildGoalTimeline([...sessions, study(8, 12, 8)], DEFAULT_GOAL_CONFIG, D(8, 21));
+    expect(afterCappedDay.today.status).toBe("complete");
+    expect(afterCappedDay.week.attainable).toBe(false);
+
+    // Lowering weekly target to 48h immediately makes the goal attainable again
+    const lowered = buildGoalTimeline(sessions, { ...DEFAULT_GOAL_CONFIG, weeklyTargetMs: 48 * HOUR_MS }, D(8, 9));
+    expect(lowered.week.attainable).toBe(true);
+    expect(lowered.warning?.code).not.toBe("unattainable_week");
+
+    // Raising daily max to 18h gives 72h max achievable → attainable immediately
+    const raisedCap = buildGoalTimeline(
+      sessions,
+      { ...DEFAULT_GOAL_CONFIG, maxRecoveryPerDayMs: 18 * HOUR_MS },
+      D(8, 9),
+    );
+    expect(raisedCap.week.remainingAchievableMs).toBe(72 * HOUR_MS);
+    expect(raisedCap.week.attainable).toBe(true);
+    expect(raisedCap.today.cappedByLimit).toBe(false);
+
+    // Next day (Friday, 3 days left) recalculates remaining achievable time and updates warning key
+    const nextDay = buildGoalTimeline(sessions, DEFAULT_GOAL_CONFIG, D(9, 9));
+    expect(nextDay.week.activeDaysRemaining).toBe(3);
+    expect(nextDay.week.remainingAchievableMs).toBe(36 * HOUR_MS);
+    expect(nextDay.warning?.key).not.toBe(tl.warning?.key);
   });
 
   it("handles 0 remaining active days gracefully without absurd daily suggestions", () => {
@@ -260,11 +312,12 @@ describe("recovery, grace period and streak state machine", () => {
     expect(tl.week.activeDaysRemaining).toBe(0);
     expect(tl.week.adjustedDailyMs).toBe(0);
     expect(tl.week.cappedDailyMs).toBe(0);
+    expect(tl.week.remainingAchievableMs).toBe(0);
     expect(tl.week.attainable).toBe(false);
     near(tl.week.achievableMs, 10);
     near(tl.week.shortfallMs, 50);
     expect(tl.warning?.code).toBe("unattainable_week");
-    expect(tl.warning?.title).toMatch(/not reachable/i);
+    expect(tl.warning?.title).toBe("Unachievable under current daily limit");
   });
 
   it("keeps heavy recovery within daily cap attainable with a medium warning", () => {

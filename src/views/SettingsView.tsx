@@ -453,10 +453,11 @@ export function SettingsView() {
               <p className="w-full text-[12px] font-semibold text-danger flex items-start gap-1.5">
                 <I n="alert" className="h-4 w-4 shrink-0 mt-0.5" />
                 <span>
-                  This week&rsquo;s target ({fmtGoalDuration(app.goalTimeline.week.targetMs)}) exceeds what&rsquo;s achievable
-                  with your {fmtGoalDuration(app.goalTimeline.week.dailyCapMs)} daily cap. Achievable max:{" "}
-                  {fmtGoalDuration(app.goalTimeline.week.achievableMs)} ({fmtGoalDuration(app.goalTimeline.week.shortfallMs)}{" "}
-                  short).
+                  {app.goalTimeline.week.statusLabel}. Weekly goal: {fmtGoalDuration(app.goalTimeline.week.targetMs)} ·
+                  Remaining: {fmtGoalDuration(app.goalTimeline.week.remainingMs)} · Max achievable:{" "}
+                  {fmtGoalDuration(app.goalTimeline.week.remainingAchievableMs)} (
+                  {fmtGoalDuration(app.goalTimeline.week.dailyCapMs)}/day cap). Adjust weekly goal or extend the
+                  deadline.
                 </span>
               </p>
             )}

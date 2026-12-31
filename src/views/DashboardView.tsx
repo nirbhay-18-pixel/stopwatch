@@ -192,11 +192,12 @@ export function DashboardView() {
   } = app;
   const nav = useNav();
   const liveNow = useNow(activeTimer !== null);
-  const now = activeTimer ? liveNow : Math.max(liveNow, goalTimeline.today.dayStart);
+  const dayAnchor = goalTimeline.today.dayStart;
+  const now = activeTimer ? liveNow : Math.max(liveNow, dayAnchor);
   const [inspectKey, setInspectKey] = useState<string | null>(null);
   const today = useMemo(
-    () => sessions.filter((s) => isToday(s.startedAt, now)),
-    [sessions, goalTimeline.today.dayStart, activeTimer !== null],
+    () => sessions.filter((s) => isToday(s.startedAt, dayAnchor)),
+    [sessions, dayAnchor],
   );
 
   const todayMs = sum(today);
@@ -342,8 +343,11 @@ export function DashboardView() {
             </div>
           </div>
           <p className="relative mt-3 text-[11.5px] text-mut">
-            Today&rsquo;s requirement is recalculated from the weekly target ({fmtGoalDuration(gt.week.targetMs)}) and the{" "}
-            {gt.week.activeDaysRemaining} active day{gt.week.activeDaysRemaining === 1 ? "" : "s"} left this week.
+            Today&rsquo;s target is calculated from the weekly goal ({fmtGoalDuration(gt.week.targetMs)}) and{" "}
+            {gt.week.activeDaysRemaining} active day{gt.week.activeDaysRemaining === 1 ? "" : "s"} remaining
+            {todayGoal.cappedByLimit
+              ? `, capped at your ${fmtGoalDuration(gt.week.dailyCapMs)} daily maximum.`
+              : "."}
           </p>
         </div>
 
@@ -403,22 +407,26 @@ export function DashboardView() {
           </div>
           <div className="mt-auto pt-4 grid grid-cols-2 gap-2">
             <div className="rounded-lg bg-raise/60 px-3 py-2">
-              <p className="tick-label">{gt.week.attainable ? "Still needed" : "Achievable max"}</p>
+              <p className="tick-label">{gt.week.attainable ? "Remaining" : "Max achievable"}</p>
               <p className="mt-1 font-mono font-bold text-[15px] tabular">
-                {gt.week.attainable ? fmtGoalDuration(gt.week.remainingMs) : fmtGoalDuration(gt.week.achievableMs)}
+                {gt.week.attainable
+                  ? fmtGoalDuration(gt.week.remainingMs)
+                  : fmtGoalDuration(gt.week.remainingAchievableMs)}
               </p>
             </div>
             <div className="rounded-lg bg-raise/60 px-3 py-2">
-              <p className="tick-label">{gt.week.attainable ? "Per day now" : "Capped / day"}</p>
+              <p className="tick-label">{gt.week.attainable ? "Per day now" : "Remaining"}</p>
               <p className={`mt-1 font-mono font-bold text-[15px] tabular ${!gt.week.attainable ? "text-danger" : ""}`}>
-                {fmtGoalDuration(gt.week.cappedDailyMs)}
+                {gt.week.attainable
+                  ? fmtGoalDuration(gt.week.cappedDailyMs)
+                  : fmtGoalDuration(gt.week.remainingMs)}
               </p>
             </div>
           </div>
           {!gt.week.attainable && (
-            <p className="mt-2 text-[11px] text-danger font-semibold">
-              Weekly target unreachable within your {fmtGoalDuration(gt.week.dailyCapMs)} daily cap (
-              {fmtGoalDuration(gt.week.shortfallMs)} short).
+            <p className="mt-2 text-[11px] text-danger font-semibold leading-snug">
+              {gt.week.statusLabel}.{" "}
+              <span className="font-normal text-mut">Adjust weekly goal or extend the deadline.</span>
             </p>
           )}
           {gt.week.prorated && (

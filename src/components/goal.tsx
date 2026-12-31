@@ -206,20 +206,29 @@ export function RecoveryNotice({ compact = false }: { compact?: boolean }) {
           <p className="font-bold text-[13.5px] leading-tight">{warning.title}</p>
           <p className="text-[12.5px] text-mut mt-1 leading-snug">{warning.body}</p>
           {!week.attainable && (
-            <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] font-mono tabular">
-              <span>
-                <span className="text-mut">Achievable max:</span>{" "}
-                <strong className="text-ink">{fmtGoalDuration(week.achievableMs)}</strong>
-              </span>
-              <span>
-                <span className="text-mut">Shortfall:</span>{" "}
-                <strong className="text-danger">{fmtGoalDuration(week.shortfallMs)}</strong>
-              </span>
-              <span>
-                <span className="text-mut">Daily cap:</span>{" "}
-                <strong className="text-ink">{fmtGoalDuration(week.dailyCapMs)}</strong>
-              </span>
+            <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11.5px]">
+              <div className="rounded-lg bg-surface/80 border border-line px-2.5 py-1.5">
+                <span className="block text-[10px] font-bold uppercase tracking-[0.1em] text-mut">Weekly goal</span>
+                <strong className="font-mono text-ink">{fmtGoalDuration(week.targetMs)}</strong>
+              </div>
+              <div className="rounded-lg bg-surface/80 border border-line px-2.5 py-1.5">
+                <span className="block text-[10px] font-bold uppercase tracking-[0.1em] text-mut">Remaining time</span>
+                <strong className="font-mono text-ink">{fmtGoalDuration(week.remainingMs)}</strong>
+              </div>
+              <div className="rounded-lg bg-surface/80 border border-line px-2.5 py-1.5">
+                <span className="block text-[10px] font-bold uppercase tracking-[0.1em] text-mut">Max achievable</span>
+                <strong className="font-mono text-ink">{fmtGoalDuration(week.remainingAchievableMs)}</strong>
+              </div>
+              <div className="rounded-lg bg-surface/80 border border-line px-2.5 py-1.5">
+                <span className="block text-[10px] font-bold uppercase tracking-[0.1em] text-mut">Daily cap</span>
+                <strong className="font-mono text-ink">{fmtGoalDuration(week.dailyCapMs)}</strong>
+              </div>
             </div>
+          )}
+          {warning.suggestedAction && (
+            <p className="mt-2 text-[12px] text-ink font-semibold">
+              Suggested action: <span className="font-normal text-mut">{warning.suggestedAction}</span>
+            </p>
           )}
         </div>
         <button

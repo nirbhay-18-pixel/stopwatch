@@ -828,38 +828,57 @@ export function AppProvider({
 
   /* ------------------------- live goal clock ----------------------------- */
   const lastTzRef = useRef<string | null>(null);
+  const lastDayKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!ready) return;
-    const tick = () => {
+    const readTz = () => {
       try {
-        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        lastTzRef.current = tz;
+        return Intl.DateTimeFormat().resolvedOptions().timeZone;
       } catch {
-        /* ignore */
+        return null;
       }
-      setClockTick(Date.now());
     };
-    tick();
-    const id = window.setInterval(() => {
-      let tzChanged = false;
-      try {
-        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        if (lastTzRef.current && tz !== lastTzRef.current) tzChanged = true;
-        lastTzRef.current = tz;
-      } catch {
-        /* ignore */
+    const keyOf = (ts: number) => {
+      const d = new Date(ts);
+      return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+    };
+    const syncClock = (force = false) => {
+      const now = Date.now();
+      const tz = readTz();
+      const dk = keyOf(now);
+      const changed = force || dk !== lastDayKeyRef.current || tz !== lastTzRef.current;
+      lastTzRef.current = tz;
+      lastDayKeyRef.current = dk;
+      if (changed) setClockTick(now);
+    };
+    syncClock(true);
+
+    /* Schedule an exact midnight wake-up so a new day recalculates immediately. */
+    let midnightTimer: number | null = null;
+    const scheduleMidnight = () => {
+      if (midnightTimer != null) window.clearTimeout(midnightTimer);
+      const d = new Date();
+      d.setHours(24, 0, 1, 0);
+      const delay = Math.max(1_000, Math.min(d.getTime() - Date.now(), 25 * 3_600_000));
+      midnightTimer = window.setTimeout(() => {
+        syncClock(true);
+        scheduleMidnight();
+      }, delay);
+    };
+    scheduleMidnight();
+
+    const id = window.setInterval(() => syncClock(false), 60_000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        syncClock(false);
+        scheduleMidnight();
       }
-      if (tzChanged) {
-        setClockTick(Date.now());
-      } else {
-        setClockTick(Date.now());
-      }
-    }, 60_000);
-    const onVis = () => tick();
-    const onFocus = () => tick();
+    };
+    const onFocus = () => syncClock(false);
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("focus", onFocus);
     return () => {
+      if (midnightTimer != null) window.clearTimeout(midnightTimer);
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("focus", onFocus);
@@ -1512,15 +1531,16 @@ export function AppProvider({
   ]);
 
   /* --------------------------- streak record ------------------------------ */
+  const longestRecorded = streakRecord?.longest ?? 0;
   useEffect(() => {
     if (!ready) return;
     const longest = goalTimeline.streak.longest;
-    if (longest > (streakRecord?.longest ?? 0)) {
+    if (longest > longestRecorded) {
       const next = { longest, achievedAt: Date.now() };
       setStreakRecord(next);
       dbSetMeta("streakRecord", next).catch(() => {});
     }
-  }, [ready, goalTimeline.streak.longest, streakRecord]);
+  }, [ready, goalTimeline.streak.longest, longestRecorded]);
 
   /* ------------------------- goal / pomodoro config ----------------------- */
   const updateGoalConfig = useCallback(

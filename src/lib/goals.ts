@@ -121,10 +121,14 @@ export interface GoalDay {
   studyMs: number;
   /** Base configured daily target for active days (0 on rest days). */
   baseTargetMs: number;
-  /** Dynamic requirement to stay on the weekly plan (0 on rest / free days). */
+  /** Daily target for this day, always capped at the user's configured maxRecoveryPerDayMs (0 on rest / free days). */
   requiredMs: number;
-  /** Realistic daily target capped at the user's configured maxRecoveryPerDayMs. */
+  /** Uncapped mathematical share (weeklyRemaining ÷ remainingActiveDays) — internal/diagnostic only. */
+  rawRequiredMs: number;
+  /** Alias of requiredMs (kept for backward compatibility — always <= maxRecoveryPerDayMs). */
   cappedRequiredMs: number;
+  /** True when the mathematical share exceeded the user's daily cap and was clamped. */
+  cappedByLimit: boolean;
   /** studyMs − requiredMs, clamped at 0. */
   surplusMs: number;
   /** requiredMs − studyMs, clamped at 0. */
@@ -180,10 +184,14 @@ export interface WeekState {
   cappedDailyMs: number;
   /** User's configured daily cap (maxRecoveryPerDayMs). */
   dailyCapMs: number;
-  /** Maximum weekly total achievable using remaining active days × daily cap. */
+  /** Maximum additional hours achievable using remaining active days × daily cap. */
+  remainingAchievableMs: number;
+  /** Maximum total weekly hours achievable (already studied + remainingAchievableMs). */
   achievableMs: number;
   /** True when the weekly target can still be reached within the daily cap. */
   attainable: boolean;
+  /** High-level status label matching the calculation. */
+  statusLabel: "On track" | "Goal met" | "Heavy recovery" | "Unachievable under current daily limit";
   /** Unachievable gap for this week when the target exceeds achievableMs. */
   shortfallMs: number;
   percent: number;
@@ -201,6 +209,8 @@ export interface GoalWarning {
   level: "medium" | "high";
   title: string;
   body: string;
+  /** Actionable suggestion for unattainable / heavy recovery states. */
+  suggestedAction?: string;
 }
 
 export interface GoalTimeline {
@@ -371,8 +381,11 @@ export function buildGoalTimeline(
     const remainingActive = activeDaysInRange(activeSet, cursor, info.weekEnd);
     const weeklyRemaining = Math.max(0, info.target - weekStudyBefore);
     const adjusted = isActive && remainingActive > 0 ? weeklyRemaining / remainingActive : 0;
-    const requiredMs = isActive ? Math.max(0, adjusted) : 0;
-    const isFree = isActive && requiredMs <= 0;
+    const rawRequiredMs = isActive ? Math.max(0, adjusted) : 0;
+    /* NEVER force a daily target beyond the user's configured daily cap. */
+    const requiredMs = isActive ? Math.min(rawRequiredMs, config.maxRecoveryPerDayMs) : 0;
+    const cappedByLimit = isActive && rawRequiredMs > config.maxRecoveryPerDayMs + 60_000;
+    const isFree = isActive && rawRequiredMs <= 0;
 
     const deficitMs = Math.max(0, requiredMs - studyMs);
     const surplusMs = Math.max(0, studyMs - requiredMs);
@@ -402,7 +415,9 @@ export function buildGoalTimeline(
       studyMs,
       baseTargetMs: isActive ? config.dailyTargetMs : 0,
       requiredMs,
-      cappedRequiredMs: isActive ? Math.min(requiredMs, config.maxRecoveryPerDayMs) : 0,
+      rawRequiredMs,
+      cappedRequiredMs: requiredMs,
+      cappedByLimit,
       surplusMs,
       deficitMs,
       status,
@@ -530,13 +545,23 @@ export function buildGoalTimeline(
   const weekStudyMs = weekDays.reduce((sum, d) => sum + d.studyMs, 0);
   const activeDaysRemaining = activeDaysInRange(activeSet, todayStart, weekEnd);
   const weekRemaining = Math.max(0, thisWeekInfo.target - weekStudyMs);
-  const maxRemainingMs = activeDaysRemaining * config.maxRecoveryPerDayMs;
-  const achievableMs = weekStudyMs + maxRemainingMs;
-  const shortfallMs = Math.max(0, weekRemaining - maxRemainingMs);
+  const remainingAchievableMs = activeDaysRemaining * config.maxRecoveryPerDayMs;
+  const achievableMs = weekStudyMs + remainingAchievableMs;
+  const shortfallMs = Math.max(0, weekRemaining - remainingAchievableMs);
   const attainable = weekRemaining <= 60_000 || (activeDaysRemaining > 0 && shortfallMs <= 60_000);
   const weekAdjusted = activeDaysRemaining > 0 ? weekRemaining / activeDaysRemaining : 0;
   const cappedDailyMs =
     activeDaysRemaining > 0 ? Math.min(config.maxRecoveryPerDayMs, weekAdjusted) : 0;
+  const isHeavyRecovery =
+    attainable && weekAdjusted > config.dailyTargetMs * 1.5 && weekAdjusted > 60_000;
+  const statusLabel: WeekState["statusLabel"] =
+    weekRemaining <= 60_000
+      ? "Goal met"
+      : !attainable
+        ? "Unachievable under current daily limit"
+        : isHeavyRecovery
+          ? "Heavy recovery"
+          : "On track";
   const weekCompleteDays = weekDays.filter((d) => d.status === "complete").length;
   const weekPending = pendingDays.length > 0;
 
@@ -552,8 +577,10 @@ export function buildGoalTimeline(
     adjustedDailyMs: weekAdjusted,
     cappedDailyMs,
     dailyCapMs: config.maxRecoveryPerDayMs,
+    remainingAchievableMs,
     achievableMs,
     attainable,
+    statusLabel,
     shortfallMs,
     percent:
       thisWeekInfo.target > 0
@@ -569,45 +596,39 @@ export function buildGoalTimeline(
 
   let warning: GoalWarning | null = null;
   if (!attainable) {
-    const capH = Math.round(config.maxRecoveryPerDayMs / 60_000);
-    const targetH = Math.round(thisWeekInfo.target / 60_000);
+    const capMin = Math.round(config.maxRecoveryPerDayMs / 60_000);
+    const targetMin = Math.round(thisWeekInfo.target / 60_000);
     const weekId = dayKey(thisWeekStart);
     if (activeDaysRemaining === 0) {
       warning = {
-        key: `${weekId}:unattainable_week:0:${targetH}:${capH}`,
+        key: `${weekId}:unattainable_week:0:${targetMin}:${capMin}`,
         code: "unattainable_week",
         level: "high",
-        title: "Weekly target not reachable this week",
-        body: `No active study days remain this week. You completed ${fmtGoalDuration(
-          weekStudyMs,
-        )} of ${fmtGoalDuration(thisWeekInfo.target)} (${fmtGoalDuration(
-          shortfallMs,
-        )} short). Rest up and start fresh next week, or adjust your weekly target.`,
+        title: "Unachievable under current daily limit",
+        body: `No active study days remain this week. Remaining target: ${fmtGoalDuration(
+          weekRemaining,
+        )} of ${fmtGoalDuration(thisWeekInfo.target)}.`,
+        suggestedAction: "Adjust weekly goal or extend the deadline.",
       };
     } else {
       warning = {
-        key: `${weekId}:unattainable_week:${activeDaysRemaining}:${targetH}:${capH}`,
+        key: `${weekId}:unattainable_week:${activeDaysRemaining}:${targetMin}:${capMin}`,
         code: "unattainable_week",
         level: "high",
-        title: "Weekly goal exceeds your daily cap",
+        title: "Unachievable under current daily limit",
         body: `With ${activeDaysRemaining} study day${
           activeDaysRemaining === 1 ? "" : "s"
-        } left and a ${fmtGoalDuration(
+        } remaining and a ${fmtGoalDuration(
           config.maxRecoveryPerDayMs,
-        )} daily cap, you can realistically reach ${fmtGoalDuration(
-          achievableMs,
-        )} of ${fmtGoalDuration(thisWeekInfo.target)} (${fmtGoalDuration(
-          shortfallMs,
-        )} short). Aim for up to ${fmtGoalDuration(
-          cappedDailyMs,
-        )} per day, or adjust your weekly target / active days.`,
+        )} daily cap, daily targets stay capped at ${fmtGoalDuration(cappedDailyMs)}.`,
+        suggestedAction: "Adjust weekly goal or extend the deadline.",
       };
     }
-  } else if (weekAdjusted > config.dailyTargetMs * 1.5 && weekAdjusted > 60_000) {
-    const capH = Math.round(config.maxRecoveryPerDayMs / 60_000);
+  } else if (isHeavyRecovery) {
+    const capMin = Math.round(config.maxRecoveryPerDayMs / 60_000);
     const weekId = dayKey(thisWeekStart);
     warning = {
-      key: `${weekId}:heavy_recovery:${activeDaysRemaining}:${capH}`,
+      key: `${weekId}:heavy_recovery:${activeDaysRemaining}:${capMin}`,
       code: "heavy_recovery",
       level: "medium",
       title: "Recovery is getting heavy",
@@ -616,6 +637,7 @@ export function buildGoalTimeline(
       )} per remaining study day (within your ${fmtGoalDuration(
         config.maxRecoveryPerDayMs,
       )} cap). Protect sleep — consistency beats a heroic catch-up.`,
+      suggestedAction: "Pace yourself within your daily limit.",
     };
   }
 
