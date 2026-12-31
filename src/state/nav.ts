@@ -3,6 +3,7 @@ import { createContext, useContext } from "react";
 export type View =
   | "dashboard"
   | "timer"
+  | "sources"
   | "tasks"
   | "garden"
   | "entertainment"

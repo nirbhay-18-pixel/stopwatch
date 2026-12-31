@@ -27,7 +27,7 @@ import type { PomodoroLog } from "./pomodoro";
 import type { Task } from "./tasks";
 
 const GUEST_DB_NAME = "tempo-tracker";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 export type StoreName =
   | "sessions"
@@ -36,7 +36,10 @@ export type StoreName =
   | "tasks"
   | "garden"
   | "pomodoro"
-  | "growthEvents";
+  | "growthEvents"
+  | "studySources"
+  | "approvedVideos"
+  | "activityRecords";
 
 const STORES: StoreName[] = [
   "sessions",
@@ -46,6 +49,9 @@ const STORES: StoreName[] = [
   "garden",
   "pomodoro",
   "growthEvents",
+  "studySources",
+  "approvedVideos",
+  "activityRecords",
 ];
 
 export function dbNameForUser(userId: string): string {
@@ -80,6 +86,18 @@ function upgrade(db: IDBDatabase): void {
   }
   if (!db.objectStoreNames.contains("growthEvents")) {
     db.createObjectStore("growthEvents", { keyPath: "id" });
+  }
+  /* v3 additive stores — Intelligent Study Activity Monitoring */
+  if (!db.objectStoreNames.contains("studySources")) {
+    db.createObjectStore("studySources", { keyPath: "id" });
+  }
+  if (!db.objectStoreNames.contains("approvedVideos")) {
+    const v = db.createObjectStore("approvedVideos", { keyPath: "id" });
+    v.createIndex("videoId", "videoId");
+  }
+  if (!db.objectStoreNames.contains("activityRecords")) {
+    const a = db.createObjectStore("activityRecords", { keyPath: "id" });
+    a.createIndex("startedAt", "startedAt");
   }
 }
 

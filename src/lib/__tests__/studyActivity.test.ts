@@ -1,0 +1,212 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_ACTIVITY_RULES,
+  computeActivityAnalytics,
+  defaultStudyActivitySnapshot,
+  defaultStudySources,
+  extractYouTubeVideoId,
+  makeApprovedVideo,
+  mergeStudyActivitySnapshots,
+  normalizeActivityRules,
+  resolvePlaybackState,
+  sanitizeActivityRecord,
+  sanitizeStudyActivitySnapshot,
+  sourceTimeTotals,
+  type ActivityRecord,
+} from "../studyActivity";
+import { defaultGarden } from "../garden";
+import { emptyTombstones, mergeSnapshots, type SyncSnapshot } from "../sync";
+import migration005 from "../../../supabase/migrations/005_study_activity.sql?raw";
+
+const T0 = new Date(2026, 11, 31, 10, 0, 0).getTime();
+
+function makeRec(overrides: Partial<ActivityRecord> = {}): ActivityRecord {
+  return {
+    id: "rec-1",
+    sourceId: "src-youtube",
+    sourceName: "YouTube",
+    sourceKind: "youtube",
+    videoId: "dQw4w9WgXcQ",
+    videoTitle: "Laws of Motion",
+    classification: "PRODUCTIVE",
+    verified: true,
+    startedAt: T0,
+    endedAt: T0 + 60_000,
+    durationMs: 60_000,
+    idleMs: 0,
+    createdAt: T0,
+    updatedAt: T0 + 60_000,
+    ...overrides,
+  };
+}
+
+describe("YouTube video ID extraction & validation", () => {
+  it("extracts canonical 11-char IDs from watch, youtu.be, embed, shorts, live, and raw IDs", () => {
+    expect(extractYouTubeVideoId("https://www.youtube.com/watch?v=abcDEF123_-")).toBe("abcDEF123_-");
+    expect(extractYouTubeVideoId("https://youtu.be/abcDEF123_-?t=30")).toBe("abcDEF123_-");
+    expect(extractYouTubeVideoId("https://www.youtube.com/embed/abcDEF123_-")).toBe("abcDEF123_-");
+    expect(extractYouTubeVideoId("https://youtube.com/shorts/abcDEF123_-")).toBe("abcDEF123_-");
+    expect(extractYouTubeVideoId("https://youtube.com/live/abcDEF123_-")).toBe("abcDEF123_-");
+    expect(extractYouTubeVideoId("abcDEF123_-")).toBe("abcDEF123_-");
+  });
+
+  it("rejects invalid URLs or non-YouTube links", () => {
+    expect(extractYouTubeVideoId("https://example.com/watch?v=abcDEF123_-")).toBeNull();
+    expect(extractYouTubeVideoId("https://youtube.com/watch?v=short")).toBeNull();
+    expect(extractYouTubeVideoId("")).toBeNull();
+    expect(makeApprovedVideo({ urlOrId: "not-valid", title: "Bad", subject: "Physics" })).toBeNull();
+  });
+});
+
+describe("unified productivity detection state machine", () => {
+  const base = {
+    ytState: 1,
+    videoId: "abcDEF123_-",
+    isApprovedVideo: true,
+    youtubeEnabled: true,
+    tabHidden: false,
+    hiddenForMs: 0,
+    idleForMs: 0,
+    awaitingResumeConfirm: false,
+    rules: DEFAULT_ACTIVITY_RULES,
+  };
+
+  it("counts verified PRODUCTIVE time only when an approved video is actively playing", () => {
+    expect(resolvePlaybackState(base)).toMatchObject({ state: "PRODUCTIVE", countsAsProductive: true });
+  });
+
+  it("stops productive counting immediately on unapproved videos (DISTRACTED)", () => {
+    expect(resolvePlaybackState({ ...base, isApprovedVideo: false })).toMatchObject({
+      state: "DISTRACTED",
+      countsAsProductive: false,
+    });
+  });
+
+  it("never counts buffering, paused, ended, or unstarted playback", () => {
+    expect(resolvePlaybackState({ ...base, ytState: 3 }).countsAsProductive).toBe(false);
+    expect(resolvePlaybackState({ ...base, ytState: 2 }).countsAsProductive).toBe(false);
+    expect(resolvePlaybackState({ ...base, ytState: 0 }).countsAsProductive).toBe(false);
+    expect(resolvePlaybackState({ ...base, ytState: -1 }).countsAsProductive).toBe(false);
+  });
+
+  it("pauses after tab-switch grace period, idle timeout, or resume confirmation", () => {
+    expect(resolvePlaybackState({ ...base, tabHidden: true, hiddenForMs: 5_000 }).countsAsProductive).toBe(true);
+    expect(resolvePlaybackState({ ...base, tabHidden: true, hiddenForMs: 10_000 })).toMatchObject({
+      state: "PAUSED",
+      countsAsProductive: false,
+    });
+    expect(resolvePlaybackState({ ...base, idleForMs: 120_000 })).toMatchObject({
+      state: "IDLE",
+      countsAsProductive: false,
+    });
+    expect(resolvePlaybackState({ ...base, awaitingResumeConfirm: true })).toMatchObject({
+      state: "PAUSED",
+      countsAsProductive: false,
+    });
+  });
+
+  it("respects disabled YouTube source and clamps unsafe rules", () => {
+    expect(resolvePlaybackState({ ...base, youtubeEnabled: false }).countsAsProductive).toBe(false);
+    const rules = normalizeActivityRules({ gracePeriodSec: -10, idleTimeoutSec: 99999, mode: "flexible" });
+    expect(rules.gracePeriodSec).toBe(0);
+    expect(rules.idleTimeoutSec).toBe(3600);
+    expect(rules.mode).toBe("flexible");
+  });
+});
+
+describe("activity analytics & strict verified/unverified separation", () => {
+  it("never mixes unverified external launches into verified productive totals", () => {
+    const sources = defaultStudySources(T0);
+    const videos = [makeApprovedVideo({ urlOrId: "abcDEF123_-", title: "Laws of Motion", subject: "Physics" }, T0)!];
+    const records: ActivityRecord[] = [
+      makeRec({ id: "r1", videoId: "abcDEF123_-", videoTitle: "Laws of Motion", durationMs: 2 * 3_600_000 }),
+      makeRec({ id: "r2", videoId: "zzzzzzzzzzz", videoTitle: "Random clip", classification: "DISTRACTED", verified: false, durationMs: 35 * 60_000 }),
+      makeRec({ id: "r3", sourceId: "src-chatgpt", sourceName: "ChatGPT", sourceKind: "chatgpt", videoId: undefined, videoTitle: undefined, classification: "UNVERIFIED", verified: false, durationMs: 45 * 60_000 }),
+      makeRec({ id: "r4", sourceId: "src-youtube", classification: "IDLE", verified: false, durationMs: 10 * 60_000 }),
+    ];
+
+    const stats = computeActivityAnalytics(records, sources, videos, "today", T0);
+    expect(stats.verifiedProductiveMs).toBe(2 * 3_600_000);
+    expect(stats.unproductiveMs).toBe(35 * 60_000);
+    expect(stats.unverifiedMs).toBe(45 * 60_000);
+    expect(stats.idleMs).toBe(10 * 60_000);
+    expect(stats.mostUsedPlatform?.name).toBe("YouTube");
+    expect(stats.mostWatchedVideo?.title).toBe("Laws of Motion");
+
+    const ytTotals = sourceTimeTotals(records, "src-youtube", T0);
+    expect(ytTotals.dailyVerifiedMs).toBe(2 * 3_600_000);
+  });
+
+  it("forces verified=false for non-productive records during sanitization", () => {
+    const cleaned = sanitizeActivityRecord({
+      id: "spoof",
+      sourceName: "ChatGPT",
+      sourceKind: "chatgpt",
+      classification: "UNVERIFIED",
+      verified: true,
+      startedAt: T0,
+      durationMs: 60_000,
+    });
+    expect(cleaned?.verified).toBe(false);
+  });
+});
+
+describe("cross-device sync & migration 005", () => {
+  it("merges sources, videos, records, tombstones, and rules deterministically without duplicates", () => {
+    const a = defaultStudyActivitySnapshot(T0);
+    const v1 = makeApprovedVideo({ urlOrId: "abcDEF123_-", title: "Kinematics", subject: "Physics" }, T0)!;
+    const r1 = makeRec({ id: "rec-a", durationMs: 30_000 });
+    const r2 = makeRec({ id: "rec-b", durationMs: 45_000 });
+    const local = {
+      ...a,
+      videos: [v1],
+      records: [r1],
+      rules: { ...DEFAULT_ACTIVITY_RULES, gracePeriodSec: 20 },
+      rulesAt: T0 + 100,
+    };
+    const remote = {
+      ...a,
+      videos: [v1],
+      records: [r1, r2],
+      deleted: { sources: {}, videos: {}, records: { "rec-a": T0 + 500_000 } },
+      rules: { ...DEFAULT_ACTIVITY_RULES, gracePeriodSec: 5 },
+      rulesAt: T0 + 50,
+    };
+    const merged = mergeStudyActivitySnapshots(local, remote);
+    expect(merged.videos).toHaveLength(1);
+    expect(merged.records.map((r) => r.id)).toEqual(["rec-b"]);
+    expect(merged.rules.gracePeriodSec).toBe(20);
+
+    const sanitized = sanitizeStudyActivitySnapshot(merged);
+    expect(sanitized.records.map((r) => r.id)).toEqual(["rec-b"]);
+  });
+
+  it("integrates inside main SyncSnapshot without breaking older cloud snapshots", () => {
+    const snap = (sa?: ReturnType<typeof defaultStudyActivitySnapshot>): SyncSnapshot => ({
+      version: 2,
+      resetAt: 0,
+      sessions: [],
+      tasks: [],
+      categories: [],
+      garden: defaultGarden(T0),
+      goalConfig: null,
+      goalConfigAt: 0,
+      pomodoroConfig: null,
+      pomodoroConfigAt: 0,
+      pomodoroLogs: [],
+      streakRecord: null,
+      ...(sa ? { studyActivity: sa } : {}),
+      deleted: emptyTombstones(),
+    });
+    const sa = { ...defaultStudyActivitySnapshot(T0), records: [makeRec({ id: "sync-1" })] };
+    const merged = mergeSnapshots(snap(sa), snap());
+    expect(merged.studyActivity?.records.map((r) => r.id)).toEqual(["sync-1"]);
+  });
+
+  it("migration 005 enables FORCE RLS and own-row policies on every table", () => {
+    expect(migration005).toMatch(/FORCE ROW LEVEL SECURITY/);
+    expect(migration005).toMatch(/REVOKE ALL ON TABLE public\.%I FROM PUBLIC, anon/);
+    expect(migration005).toMatch(/auth\.uid\(\) = user_id/);
+    expect(migration005).toMatch(/CHECK \(NOT verified OR classification = 'PRODUCTIVE'\)/);
+  });
+});

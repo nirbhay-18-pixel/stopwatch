@@ -19,7 +19,7 @@ export type IconName =
   | "tasks" | "leaf" | "target" | "flame" | "trophy" | "up" | "down"
   | "bell" | "sparkles" | "expand" | "shrink" | "eye" | "move"
   | "lock" | "unlock"
-  | "film" | "tv" | "layers" | "refresh";
+  | "film" | "tv" | "layers" | "refresh" | "globe";
 
 const STROKE_ICONS: Record<string, ReactNode> = {
   grid: (
@@ -267,6 +267,13 @@ const STROKE_ICONS: Record<string, ReactNode> = {
       <path d="M20.5 5.5v5h-5" />
       <path d="M3.5 18.5v-5h5" />
       <path d="M6.2 9.5A7.5 7.5 0 0 1 18.5 7l2 3.5M17.8 14.5A7.5 7.5 0 0 1 5.5 17l-2-3.5" />
+    </>
+  ),
+  globe: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
     </>
   ),
 };

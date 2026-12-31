@@ -9,6 +9,7 @@ import { AuthPanel } from "./components/AuthScreen";
 import { AccountModal } from "./components/CloudAccount";
 import { TimerView } from "./views/TimerView";
 import { DashboardView } from "./views/DashboardView";
+import { StudySourcesView } from "./views/StudySourcesView";
 import { TasksView } from "./views/TasksView";
 import { GardenView } from "./views/GardenView";
 import { HistoryView } from "./views/HistoryView";
@@ -23,6 +24,7 @@ import { VIEW_KEY, fmtClock, getElapsed } from "./lib/core";
 const NAV: Array<{ v: View; label: string; short: string; icon: IconName }> = [
   { v: "dashboard", label: "Dashboard", short: "Home", icon: "grid" },
   { v: "timer", label: "Timer", short: "Timer", icon: "timer" },
+  { v: "sources", label: "Study Sources", short: "Sources", icon: "globe" },
   { v: "tasks", label: "Tasks", short: "Tasks", icon: "tasks" },
   { v: "garden", label: "Garden", short: "Garden", icon: "leaf" },
   { v: "entertainment", label: "Entertainment", short: "Media", icon: "film" },
@@ -413,6 +415,7 @@ function Shell() {
           <div key={view} className="animate-view">
             {view === "dashboard" && <DashboardView />}
             {view === "timer" && <TimerView />}
+            {view === "sources" && <StudySourcesView />}
             {view === "tasks" && <TasksView />}
             {view === "garden" && <GardenView />}
             {view === "entertainment" && <EntertainmentView />}

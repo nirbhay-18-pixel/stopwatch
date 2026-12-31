@@ -24,6 +24,11 @@ import { mergeGarden, sanitizeGarden, type GardenState } from "./garden";
 import { normalizeGoalConfig, type GoalConfig } from "./goals";
 import { normalizePomodoroConfig, type PomodoroConfig, type PomodoroLog } from "./pomodoro";
 import { sanitizeTask, type Task } from "./tasks";
+import {
+  mergeStudyActivitySnapshots,
+  sanitizeStudyActivitySnapshot,
+  type StudyActivitySnapshot,
+} from "./studyActivity";
 
 export type SyncErrorCode =
   | "offline"
@@ -66,6 +71,8 @@ export interface SyncSnapshot {
   /** Optional user preferences (theme, default mode/timer, sound). Backward compatible. */
   settings?: Partial<Settings> | null;
   settingsAt?: number;
+  /** Optional intelligent study activity monitoring data. Backward compatible. */
+  studyActivity?: StudyActivitySnapshot | null;
   deleted: SyncTombstones;
 }
 
@@ -235,6 +242,10 @@ export function sanitizeSnapshot(raw: unknown, now = Date.now()): SyncSnapshot {
   }
   const settings = cleanSettings(r.settings);
   const settingsAt = Math.max(0, num(r.settingsAt));
+  const studyActivity =
+    r.studyActivity && typeof r.studyActivity === "object"
+      ? sanitizeStudyActivitySnapshot(r.studyActivity)
+      : null;
   return {
     version: 2,
     resetAt: Math.max(0, num(r.resetAt)),
@@ -249,6 +260,7 @@ export function sanitizeSnapshot(raw: unknown, now = Date.now()): SyncSnapshot {
     pomodoroLogs,
     streakRecord,
     ...(settings ? { settings, settingsAt } : {}),
+    ...(studyActivity ? { studyActivity } : {}),
     deleted: normalizeTombstones(r.deleted),
   };
 }
@@ -428,6 +440,14 @@ export function mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot, now = 
     settingsAt = Math.max(localSettingsAt, remoteSettingsAt);
   }
 
+  /* Study activity monitoring (optional, additive, backward compatible) */
+  let studyActivity: StudyActivitySnapshot | null = null;
+  if (local.studyActivity && remote.studyActivity) {
+    studyActivity = mergeStudyActivitySnapshots(local.studyActivity, remote.studyActivity, resetAt);
+  } else {
+    studyActivity = local.studyActivity ?? remote.studyActivity ?? null;
+  }
+
   return {
     version: 2,
     resetAt,
@@ -442,6 +462,7 @@ export function mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot, now = 
     pomodoroLogs: [...logs.values()].sort((a, b) => a.startedAt - b.startedAt),
     streakRecord,
     ...(settings ? { settings, settingsAt } : {}),
+    ...(studyActivity ? { studyActivity } : {}),
     deleted,
   };
 }
@@ -481,6 +502,20 @@ export function canonicalSnapshotHash(snap: SyncSnapshot): string {
     streakRecord: snap.streakRecord,
     settings: snap.settings ?? null,
     settingsAt: snap.settingsAt || 0,
+    studyActivity: snap.studyActivity
+      ? {
+          sources: sortIds(snap.studyActivity.sources),
+          videos: sortIds(snap.studyActivity.videos),
+          records: sortIds(snap.studyActivity.records),
+          rules: snap.studyActivity.rules,
+          rulesAt: snap.studyActivity.rulesAt || 0,
+          deleted: {
+            sources: sortMap(snap.studyActivity.deleted.sources),
+            videos: sortMap(snap.studyActivity.deleted.videos),
+            records: sortMap(snap.studyActivity.deleted.records),
+          },
+        }
+      : null,
     deleted: {
       sessions: sortMap(snap.deleted.sessions),
       tasks: sortMap(snap.deleted.tasks),
@@ -509,6 +544,14 @@ export function countSnapshotDiff(a: SyncSnapshot, b: SyncSnapshot): number {
   if (JSON.stringify(a.settings ?? null) !== JSON.stringify(b.settings ?? null)) diff += 1;
   if (JSON.stringify(a.streakRecord) !== JSON.stringify(b.streakRecord)) diff += 1;
   if (a.garden.creditsApplied !== b.garden.creditsApplied) diff += 1;
+  if (a.studyActivity || b.studyActivity) {
+    diffList(a.studyActivity?.sources ?? [], b.studyActivity?.sources ?? []);
+    diffList(a.studyActivity?.videos ?? [], b.studyActivity?.videos ?? []);
+    diffList(a.studyActivity?.records ?? [], b.studyActivity?.records ?? []);
+    if (JSON.stringify(a.studyActivity?.rules ?? null) !== JSON.stringify(b.studyActivity?.rules ?? null)) {
+      diff += 1;
+    }
+  }
   return diff;
 }
 

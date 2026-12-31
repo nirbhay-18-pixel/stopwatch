@@ -136,6 +136,22 @@ import {
   type GrowthEvent,
   type Plant,
 } from "../lib/garden";
+import {
+  DEFAULT_ACTIVITY_RULES,
+  defaultStudySources,
+  emptyStudyActivityTombstones,
+  makeApprovedVideo,
+  makeStudySource,
+  normalizeActivityRules,
+  sanitizeActivityRecord,
+  type ActivityRecord,
+  type ActivityRules,
+  type ApprovedVideo,
+  type SourceKind,
+  type StudyActivitySnapshot,
+  type StudyActivityTombstones,
+  type StudySource,
+} from "../lib/studyActivity";
 
 export interface Toast {
   id: number;
@@ -268,6 +284,21 @@ interface AppCtx {
   guestLocal: GuestSummary | null;
   moveGuestDataIntoAccount: () => Promise<boolean>;
   dismissGuestLocal: () => void;
+
+  /* Intelligent Study Activity Monitoring */
+  studySources: StudySource[];
+  approvedVideos: ApprovedVideo[];
+  activityRecords: ActivityRecord[];
+  activityRules: ActivityRules;
+  addStudySource: (input: { name: string; url: string; kind: SourceKind; category: string; enabled?: boolean; description?: string }) => Promise<StudySource>;
+  updateStudySource: (id: string, patch: Partial<Pick<StudySource, "name" | "url" | "category" | "enabled" | "description" | "kind">>) => Promise<void>;
+  deleteStudySource: (id: string) => Promise<void>;
+  addApprovedVideo: (input: { urlOrId: string; title: string; subject: string; sourceId?: string; approved?: boolean }) => Promise<ApprovedVideo | null>;
+  updateApprovedVideo: (id: string, patch: Partial<Pick<ApprovedVideo, "title" | "subject" | "approved">>) => Promise<void>;
+  deleteApprovedVideo: (id: string) => Promise<void>;
+  recordActivity: (input: Omit<ActivityRecord, "id" | "createdAt" | "updatedAt">) => Promise<ActivityRecord>;
+  deleteActivityRecord: (id: string) => Promise<void>;
+  updateActivityRules: (patch: Partial<ActivityRules>) => void;
 }
 
 export type SyncStateKind =
@@ -374,6 +405,21 @@ export function AppProvider({
   const [pomodoroReady, setPomodoroReady] = useState<PomodoroReady | null>(null);
   const [streakRecord, setStreakRecord] = useState<StreakRecord | null>(null);
   const [clockTick, setClockTick] = useState(() => Date.now());
+  const [studySources, setStudySources] = useState<StudySource[]>(() => defaultStudySources());
+  const [approvedVideos, setApprovedVideos] = useState<ApprovedVideo[]>([]);
+  const [activityRecords, setActivityRecords] = useState<ActivityRecord[]>([]);
+  const [activityRules, setActivityRules] = useState<ActivityRules>(DEFAULT_ACTIVITY_RULES);
+
+  const studySourcesRef = useRef<StudySource[]>(studySources);
+  studySourcesRef.current = studySources;
+  const approvedVideosRef = useRef<ApprovedVideo[]>(approvedVideos);
+  approvedVideosRef.current = approvedVideos;
+  const activityRecordsRef = useRef<ActivityRecord[]>(activityRecords);
+  activityRecordsRef.current = activityRecords;
+  const activityRulesRef = useRef<ActivityRules>(activityRules);
+  activityRulesRef.current = activityRules;
+  const activityRulesAtRef = useRef(0);
+  const activityTombstonesRef = useRef<StudyActivityTombstones>(emptyStudyActivityTombstones());
 
   const toastId = useRef(1);
   const timerRef = useRef<ActiveTimer | null>(null);
@@ -450,6 +496,14 @@ export function AppProvider({
       streakRecord: streakRef.current,
       settings: settingsRef.current,
       settingsAt: settingsAtRef.current,
+      studyActivity: {
+        sources: [...studySourcesRef.current],
+        videos: [...approvedVideosRef.current],
+        records: [...activityRecordsRef.current],
+        rules: activityRulesRef.current,
+        rulesAt: activityRulesAtRef.current,
+        deleted: activityTombstonesRef.current,
+      },
       deleted: tombstonesRef.current,
     };
   }, []);
@@ -557,6 +611,40 @@ export function AppProvider({
       await dbSetMeta("settingsAt", settingsAtRef.current);
     }
 
+    /* Study activity monitoring */
+    if (merged.studyActivity) {
+      const sa = merged.studyActivity;
+      const prevSrc = studySourcesRef.current;
+      const nextSrcIds = new Set(sa.sources.map((x) => x.id));
+      await dbPutAll("studySources", sa.sources);
+      for (const old of prevSrc) if (!nextSrcIds.has(old.id)) await dbDelete("studySources", old.id);
+      studySourcesRef.current = sa.sources;
+      setStudySources(sa.sources);
+
+      const prevVid = approvedVideosRef.current;
+      const nextVidIds = new Set(sa.videos.map((x) => x.id));
+      await dbPutAll("approvedVideos", sa.videos);
+      for (const old of prevVid) if (!nextVidIds.has(old.id)) await dbDelete("approvedVideos", old.id);
+      approvedVideosRef.current = sa.videos;
+      setApprovedVideos(sa.videos);
+
+      const prevRec = activityRecordsRef.current;
+      const nextRecIds = new Set(sa.records.map((x) => x.id));
+      await dbPutAll("activityRecords", sa.records);
+      for (const old of prevRec) if (!nextRecIds.has(old.id)) await dbDelete("activityRecords", old.id);
+      activityRecordsRef.current = sa.records;
+      setActivityRecords(sa.records);
+
+      activityRulesRef.current = sa.rules;
+      activityRulesAtRef.current = sa.rulesAt;
+      setActivityRules(sa.rules);
+      await dbSetMeta("studyActivityRules", sa.rules);
+      await dbSetMeta("studyActivityRulesAt", sa.rulesAt);
+
+      activityTombstonesRef.current = sa.deleted;
+      await dbSetMeta("studyActivityTombstones", sa.deleted);
+    }
+
     /* Tombstones + reset marker */
     tombstonesRef.current = merged.deleted;
     setTombstones(merged.deleted);
@@ -643,6 +731,12 @@ export function AppProvider({
           settingsAtRaw,
           lastSyncRaw,
           lastSyncHashRaw,
+          saSourcesRaw,
+          saVideosRaw,
+          saRecordsRaw,
+          saRulesRaw,
+          saRulesAtRaw,
+          saTombRaw,
         ] = await Promise.all([
           dbAll<Session>("sessions"),
           dbGetMeta<ActiveTimer>("activeTimer"),
@@ -659,6 +753,12 @@ export function AppProvider({
           dbGetMeta<number>("settingsAt"),
           dbGetMeta<number>("syncLastAt"),
           dbGetMeta<string>("syncLastHash"),
+          dbAll<StudySource>("studySources"),
+          dbAll<ApprovedVideo>("approvedVideos"),
+          dbAll<ActivityRecord>("activityRecords"),
+          dbGetMeta<ActivityRules>("studyActivityRules"),
+          dbGetMeta<number>("studyActivityRulesAt"),
+          dbGetMeta<StudyActivityTombstones>("studyActivityTombstones"),
         ]);
         sess.sort((a, b) => b.startedAt - a.startedAt);
         const g = gardenRow ?? defaultGarden();
@@ -672,6 +772,20 @@ export function AppProvider({
         const goalAt = Number(goalAtRaw) || 0;
         const pomoAt = Number(pomoAtRaw) || 0;
         const settingsAt = Number(settingsAtRaw) || 0;
+        let loadedSources = saSourcesRaw.length > 0 ? [...saSourcesRaw].sort((a, b) => a.createdAt - b.createdAt) : defaultStudySources();
+        if (saSourcesRaw.length === 0) void dbPutAll("studySources", loadedSources);
+        const loadedVideos = [...saVideosRaw].sort((a, b) => b.updatedAt - a.updatedAt);
+        const loadedRecords = [...saRecordsRaw].sort((a, b) => b.startedAt - a.startedAt);
+        const loadedRules = normalizeActivityRules(saRulesRaw);
+        const loadedRulesAt = Number(saRulesAtRaw) || 0;
+        const loadedSaTomb: StudyActivityTombstones =
+          saTombRaw && typeof saTombRaw === "object"
+            ? {
+                sources: saTombRaw.sources ?? {},
+                videos: saTombRaw.videos ?? {},
+                records: saTombRaw.records ?? {},
+              }
+            : emptyStudyActivityTombstones();
         if (!alive) return;
 
         /* Update refs first so buildSnapshot() reflects the loaded state. */
@@ -688,6 +802,12 @@ export function AppProvider({
         goalConfigAtRef.current = goalAt;
         pomodoroConfigAtRef.current = pomoAt;
         settingsAtRef.current = settingsAt;
+        studySourcesRef.current = loadedSources;
+        approvedVideosRef.current = loadedVideos;
+        activityRecordsRef.current = loadedRecords;
+        activityRulesRef.current = loadedRules;
+        activityRulesAtRef.current = loadedRulesAt;
+        activityTombstonesRef.current = loadedSaTomb;
 
         setCategories(cats);
         setSessions(sess);
@@ -698,6 +818,10 @@ export function AppProvider({
         setPomodoroConfig(pomo);
         setStreakRecord(streakRaw ?? null);
         setTombstones(tomb);
+        setStudySources(loadedSources);
+        setApprovedVideos(loadedVideos);
+        setActivityRecords(loadedRecords);
+        setActivityRules(loadedRules);
         const bootHash = canonicalSnapshotHash(buildSnapshot());
         const savedSyncHash = typeof lastSyncHashRaw === "string" ? lastSyncHashRaw : null;
         const savedSyncAt = typeof lastSyncRaw === "number" ? lastSyncRaw : null;
@@ -951,6 +1075,10 @@ export function AppProvider({
     pomodoroLogs,
     streakRecord,
     settings,
+    studySources,
+    approvedVideos,
+    activityRecords,
+    activityRules,
     tombstones,
   ]);
 
@@ -2325,6 +2453,161 @@ export function AppProvider({
     }
   }, [syncAvailable, toast]);
 
+  /* -------------------- intelligent study activity CRUD ------------------- */
+  const addStudyActivityTombstone = useCallback(
+    (bucket: keyof StudyActivityTombstones, id: string) => {
+      const next: StudyActivityTombstones = {
+        ...activityTombstonesRef.current,
+        [bucket]: { ...activityTombstonesRef.current[bucket], [id]: Date.now() },
+      };
+      activityTombstonesRef.current = next;
+      dbSetMeta("studyActivityTombstones", next).catch(() => {});
+    },
+    [],
+  );
+
+  const addStudySource = useCallback(
+    async (input: { name: string; url: string; kind: SourceKind; category: string; enabled?: boolean; description?: string }) => {
+      const src = makeStudySource({ ...input, enabled: input.enabled !== false });
+      const next = [...studySourcesRef.current, src];
+      studySourcesRef.current = next;
+      setStudySources(next);
+      await dbPut("studySources", src);
+      toast("success", `Study source added · ${src.name}`);
+      return src;
+    },
+    [toast],
+  );
+
+  const updateStudySource = useCallback(
+    async (id: string, patch: Partial<Pick<StudySource, "name" | "url" | "category" | "enabled" | "description" | "kind">>) => {
+      const now = Date.now();
+      const next = studySourcesRef.current.map((s) =>
+        s.id === id ? { ...s, ...patch, updatedAt: now } : s,
+      );
+      const updated = next.find((s) => s.id === id);
+      if (!updated) return;
+      studySourcesRef.current = next;
+      setStudySources(next);
+      await dbPut("studySources", updated);
+    },
+    [],
+  );
+
+  const deleteStudySource = useCallback(
+    async (id: string) => {
+      const next = studySourcesRef.current.filter((s) => s.id !== id);
+      studySourcesRef.current = next;
+      setStudySources(next);
+      await dbDelete("studySources", id);
+      addStudyActivityTombstone("sources", id);
+      toast("info", "Study source removed.");
+    },
+    [addStudyActivityTombstone, toast],
+  );
+
+  const addApprovedVideo = useCallback(
+    async (input: { urlOrId: string; title: string; subject: string; sourceId?: string; approved?: boolean }) => {
+      const video = makeApprovedVideo(input);
+      if (!video) {
+        toast("error", "Enter a valid YouTube URL or 11-character video ID.");
+        return null;
+      }
+      const existing = approvedVideosRef.current.find((v) => v.videoId === video.videoId);
+      if (existing) {
+        const updated: ApprovedVideo = {
+          ...existing,
+          title: video.title,
+          subject: video.subject,
+          approved: input.approved !== false,
+          updatedAt: Date.now(),
+        };
+        const next = approvedVideosRef.current.map((v) => (v.id === existing.id ? updated : v));
+        approvedVideosRef.current = next;
+        setApprovedVideos(next);
+        await dbPut("approvedVideos", updated);
+        toast("info", `Updated existing video · ${updated.title}`);
+        return updated;
+      }
+      const next = [video, ...approvedVideosRef.current];
+      approvedVideosRef.current = next;
+      setApprovedVideos(next);
+      await dbPut("approvedVideos", video);
+      toast("success", `Video added · ${video.title}`);
+      return video;
+    },
+    [toast],
+  );
+
+  const updateApprovedVideo = useCallback(
+    async (id: string, patch: Partial<Pick<ApprovedVideo, "title" | "subject" | "approved">>) => {
+      const now = Date.now();
+      const next = approvedVideosRef.current.map((v) =>
+        v.id === id ? { ...v, ...patch, updatedAt: now } : v,
+      );
+      const updated = next.find((v) => v.id === id);
+      if (!updated) return;
+      approvedVideosRef.current = next;
+      setApprovedVideos(next);
+      await dbPut("approvedVideos", updated);
+    },
+    [],
+  );
+
+  const deleteApprovedVideo = useCallback(
+    async (id: string) => {
+      const next = approvedVideosRef.current.filter((v) => v.id !== id);
+      approvedVideosRef.current = next;
+      setApprovedVideos(next);
+      await dbDelete("approvedVideos", id);
+      addStudyActivityTombstone("videos", id);
+      toast("info", "Video removed from library.");
+    },
+    [addStudyActivityTombstone, toast],
+  );
+
+  const recordActivity = useCallback(
+    async (input: Omit<ActivityRecord, "id" | "createdAt" | "updatedAt">) => {
+      const now = Date.now();
+      const cleaned = sanitizeActivityRecord({
+        ...input,
+        id: uid(),
+        createdAt: now,
+        updatedAt: now,
+      })!;
+      const next = [cleaned, ...activityRecordsRef.current];
+      activityRecordsRef.current = next;
+      setActivityRecords(next);
+      await dbPut("activityRecords", cleaned);
+      return cleaned;
+    },
+    [],
+  );
+
+  const deleteActivityRecord = useCallback(
+    async (id: string) => {
+      const next = activityRecordsRef.current.filter((r) => r.id !== id);
+      activityRecordsRef.current = next;
+      setActivityRecords(next);
+      await dbDelete("activityRecords", id);
+      addStudyActivityTombstone("records", id);
+      toast("info", "Activity record deleted.");
+    },
+    [addStudyActivityTombstone, toast],
+  );
+
+  const updateActivityRules = useCallback((patch: Partial<ActivityRules>) => {
+    setActivityRules((prev) => {
+      const next = normalizeActivityRules({ ...prev, ...patch });
+      const at = Date.now();
+      activityRulesRef.current = next;
+      activityRulesAtRef.current = at;
+      dbSetMeta("studyActivityRules", next).catch(() => {});
+      dbSetMeta("studyActivityRulesAt", at).catch(() => {});
+      return next;
+    });
+  }, []);
+
   /* -------------------- warn before closing with a live timer -------------- */
   useEffect(() => {
     if (!activeTimer) return;
@@ -2401,6 +2684,19 @@ export function AppProvider({
       guestLocal,
       moveGuestDataIntoAccount,
       dismissGuestLocal,
+      studySources,
+      approvedVideos,
+      activityRecords,
+      activityRules,
+      addStudySource,
+      updateStudySource,
+      deleteStudySource,
+      addApprovedVideo,
+      updateApprovedVideo,
+      deleteApprovedVideo,
+      recordActivity,
+      deleteActivityRecord,
+      updateActivityRules,
     }),
     [
       ready, sessions, categories, activeTimer, timesUp, settings, themeDark,
@@ -2414,6 +2710,9 @@ export function AppProvider({
       pomodoroConfig, updatePomodoroConfig, pomodoroLogs, pomodoroReady,
       pomodoroStatsToday, startPomodoro, startReadyPomodoroPhase, dismissPomodoroReady,
       syncAvailable, syncStatus, syncNow, guestLocal, moveGuestDataIntoAccount, dismissGuestLocal,
+      studySources, approvedVideos, activityRecords, activityRules, addStudySource, updateStudySource,
+      deleteStudySource, addApprovedVideo, updateApprovedVideo, deleteApprovedVideo,
+      recordActivity, deleteActivityRecord, updateActivityRules,
     ],
   );
 
