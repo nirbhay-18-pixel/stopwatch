@@ -290,11 +290,21 @@ export function EntertainmentProvider({
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
+  const toastsRef = useRef<EntertainmentToast[]>([]);
+  toastsRef.current = toasts;
+
   const pushToast = useCallback((kind: EntertainmentToast["kind"], msg: string) => {
+    if (toastsRef.current.some((t) => t.kind === kind && t.msg === msg)) return;
     const id = entUid();
-    setToasts((prev) => [...prev.slice(-3), { id, kind, msg }]);
+    const next = [...toastsRef.current.slice(-3), { id, kind, msg }];
+    toastsRef.current = next;
+    setToasts(next);
     window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
+      setToasts((cur) => {
+        const filtered = cur.filter((t) => t.id !== id);
+        toastsRef.current = filtered;
+        return filtered;
+      });
     }, 3600);
   }, []);
 

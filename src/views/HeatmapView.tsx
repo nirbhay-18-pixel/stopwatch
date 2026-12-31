@@ -13,6 +13,7 @@ import {
   getElapsed,
   isToday,
   lapsOf,
+  nextDayStart,
   segmentsOf,
   startOfDay,
   startOfMonth,
@@ -67,30 +68,36 @@ interface DayData {
 function splitSegmentAcrossDays(segment: { startedAt: number; endedAt: number | null; duration: number; pausedMs: number }): Array<{ date: number; activeMs: number; pausedMs: number }> {
   const result: Array<{ date: number; activeMs: number; pausedMs: number }> = [];
   const start = segment.startedAt;
-  const end = segment.endedAt || Date.now();
-  
+  const end = segment.endedAt ?? Date.now();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return result;
+
   const totalWallClock = end - start;
-  const pauseRatio = totalWallClock > 0 ? segment.pausedMs / totalWallClock : 0;
-  
+  const clampedActive = Math.max(0, Math.min(segment.duration, totalWallClock));
+  const clampedPaused = Math.max(0, Math.min(segment.pausedMs, totalWallClock - clampedActive));
+  const activeRatio = clampedActive / totalWallClock;
+  const pauseRatio = clampedPaused / totalWallClock;
+
   let current = start;
   while (current < end) {
     const dayStart = startOfDay(current);
-    const dayEnd = dayStart + 86_400_000;
+    const dayEnd = nextDayStart(current);
+    if (dayEnd <= current) break;
     const segmentEnd = Math.min(end, dayEnd);
-    
+
     const dayWallClock = segmentEnd - current;
+    if (dayWallClock <= 0) break;
+    const dayActiveMs = Math.round(dayWallClock * activeRatio);
     const dayPausedMs = Math.round(dayWallClock * pauseRatio);
-    const dayActiveMs = dayWallClock - dayPausedMs;
-    
+
     result.push({
       date: dayStart,
       activeMs: dayActiveMs,
       pausedMs: dayPausedMs,
     });
-    
+
     current = dayEnd;
   }
-  
+
   return result;
 }
 
@@ -287,28 +294,25 @@ export function HeatmapView() {
     };
   }, [dayMap, selectedYear, selectedMonth]);
 
-  // Generate date range based on drill level
+  // Generate date range based on drill level (DST-safe)
   const dateRange = useMemo(() => {
     const dates: number[] = [];
 
     if (drillLevel === "year") {
-      // All days in the selected year
-      const yearStart = new Date(selectedYear, 0, 1);
-      const yearEnd = new Date(selectedYear + 1, 0, 1);
-      const daysInYear = Math.ceil((yearEnd.getTime() - yearStart.getTime()) / 86_400_000);
-      for (let i = 0; i < daysInYear; i++) {
-        dates.push(yearStart.getTime() + i * 86_400_000);
+      let cursor = startOfDay(new Date(selectedYear, 0, 1).getTime());
+      const yearEnd = startOfDay(new Date(selectedYear + 1, 0, 1).getTime());
+      while (cursor < yearEnd) {
+        dates.push(cursor);
+        cursor = nextDayStart(cursor);
       }
     } else if (drillLevel === "month") {
-      // All days in the selected month
-      const monthStart = new Date(selectedYear, selectedMonth, 1);
-      const monthEnd = new Date(selectedYear, selectedMonth + 1, 1);
-      const daysInMonth = Math.ceil((monthEnd.getTime() - monthStart.getTime()) / 86_400_000);
-      for (let i = 0; i < daysInMonth; i++) {
-        dates.push(monthStart.getTime() + i * 86_400_000);
+      let cursor = startOfDay(new Date(selectedYear, selectedMonth, 1).getTime());
+      const monthEnd = startOfDay(new Date(selectedYear, selectedMonth + 1, 1).getTime());
+      while (cursor < monthEnd) {
+        dates.push(cursor);
+        cursor = nextDayStart(cursor);
       }
     } else if (drillLevel === "day") {
-      // Just the selected day (if we have one)
       if (selectedDay) {
         dates.push(selectedDay.date);
       }
@@ -459,7 +463,9 @@ export function HeatmapView() {
                 <p className="tick-label">Most active day</p>
                 <p className="mt-1 font-semibold">
                   {fmtDate(yearStats.mostActiveDay)}
-                  <span className="ml-2 text-mut font-normal">{fmtDur(yearStats.monthlyTotals[new Date(yearStats.mostActiveDay).getMonth()] > 0 ? dayMap.get(dayKey(yearStats.mostActiveDay))?.totalActive || 0 : 0)}</span>
+                  <span className="ml-2 text-mut font-normal">
+                    {fmtDur(dayMap.get(dayKey(yearStats.mostActiveDay))?.totalActive || 0)}
+                  </span>
                 </p>
               </div>
             )}
@@ -606,9 +612,14 @@ function YearHeatmap({
   themeDark: boolean;
   onDayClick: (date: number) => void;
 }) {
-  // Group by weeks (columns)
-  const weeks: number[][] = [];
-  let currentWeek: number[] = [];
+  // Group by weeks (columns), padding leading slots so rows align Mon–Sun.
+  const weeks: Array<Array<number | null>> = [];
+  let currentWeek: Array<number | null> = [];
+
+  if (dates.length > 0) {
+    const firstDow = (new Date(dates[0]).getDay() + 6) % 7; // Monday = 0
+    for (let p = 0; p < firstDow; p++) currentWeek.push(null);
+  }
 
   for (const date of dates) {
     const d = new Date(date);
@@ -626,7 +637,10 @@ function YearHeatmap({
     <div className="inline-flex gap-[3px]">
       {weeks.map((week, wi) => (
         <div key={wi} className="flex flex-col gap-[3px]">
-          {week.map((date) => {
+          {week.map((date, di) => {
+            if (date === null) {
+              return <div key={`pad-${wi}-${di}`} className="h-[13px] w-[13px]" aria-hidden="true" />;
+            }
             const key = dayKey(date);
             const day = dayMap.get(key);
             const level = day ? getIntensityLevel(day.totalActive) : 0;
@@ -664,6 +678,7 @@ function MonthHeatmap({
   themeDark: boolean;
   onDayClick: (date: number) => void;
 }) {
+  const leadingSlots = dates.length > 0 ? (new Date(dates[0]).getDay() + 6) % 7 : 0;
   return (
     <div className="grid grid-cols-7 gap-[3px]">
       {/* Weekday headers */}
@@ -671,6 +686,9 @@ function MonthHeatmap({
         <div key={day} className="text-center text-[10px] font-bold text-mut py-1">
           {day}
         </div>
+      ))}
+      {Array.from({ length: leadingSlots }).map((_, i) => (
+        <div key={`pad-${i}`} aria-hidden="true" />
       ))}
       {/* Days */}
       {dates.map((date) => {
@@ -694,7 +712,7 @@ function MonthHeatmap({
             aria-label={`${fmtDate(date)}: ${day ? fmtDur(day.totalActive) : "No activity"}`}
           >
             <span className={`text-[11px] font-bold ${level > 2 ? "text-bg" : "text-ink"}`}>{dayNum}</span>
-            {day && <span className={`text-[9px] ${level > 2 ? "text-bg/80" : "text-mut"}`}>{fmtDur(day.totalActive)}</span>}
+            {day && <span className={`text-[9px] leading-none hidden min-[420px]:block ${level > 2 ? "text-bg/80" : "text-mut"}`}>{fmtDur(day.totalActive)}</span>}
           </button>
         );
       })}

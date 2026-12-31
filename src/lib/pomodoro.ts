@@ -4,7 +4,7 @@
    breaks are logged separately and never count as study time.
    --------------------------------------------------------------------------- */
 
-import { dayKey, type Session } from "./core";
+import { addDays, dayKey, nextDayStart, startOfDay, type Session } from "./core";
 
 export interface PomodoroConfig {
   focusMs: number;
@@ -195,10 +195,8 @@ export function pomodoroStats(
 }
 
 export function pomodoroStatsForDay(sessions: Session[], logs: PomodoroLog[], now = Date.now()): PomodoroStats {
-  const d = new Date(now);
-  d.setHours(0, 0, 0, 0);
-  const start = d.getTime();
-  const end = start + 86_400_000;
+  const start = startOfDay(now);
+  const end = nextDayStart(start);
   return pomodoroStats(sessions, logs, start, end);
 }
 
@@ -208,12 +206,11 @@ export function recentPomodoroDays(
   days: number,
   now = Date.now(),
 ): Array<{ key: string; stats: PomodoroStats }> {
-  const base = new Date(now);
-  base.setHours(0, 0, 0, 0);
+  const today = startOfDay(now);
   const out: Array<{ key: string; stats: PomodoroStats }> = [];
   for (let i = days - 1; i >= 0; i--) {
-    const start = base.getTime() - i * 86_400_000;
-    const end = start + 86_400_000;
+    const start = addDays(today, -i);
+    const end = nextDayStart(start);
     out.push({ key: dayKey(start), stats: pomodoroStats(sessions, logs, start, end) });
   }
   return out;

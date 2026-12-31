@@ -1,9 +1,27 @@
 /* Shared goal / streak / recovery presentation primitives. */
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useApp } from "../state/AppContext";
 import { I } from "./ui";
 import { fmtGoalDuration, type GoalDayStatus } from "../lib/goals";
 import { fmtDate } from "../lib/core";
+
+const DISMISSED_WARNING_KEY = "tempo.dismissedWarning.v1";
+
+function readDismissedWarning(): string | null {
+  try {
+    return localStorage.getItem(DISMISSED_WARNING_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveDismissedWarning(key: string): void {
+  try {
+    localStorage.setItem(DISMISSED_WARNING_KEY, key);
+  } catch {
+    /* ignore */
+  }
+}
 
 export const STATUS_META: Record<GoalDayStatus, { label: string; cls: string; dot: string }> = {
   complete: { label: "Goal met", cls: "text-pine bg-pine/12 border-pine/30", dot: "bg-pine" },
@@ -110,14 +128,17 @@ export function MeterBar({
  * wherever growth or streaks are displayed.
  */
 export function RecoveryNotice({ compact = false }: { compact?: boolean }) {
-  const { goalTimeline, goalConfig } = useApp();
+  const { goalTimeline } = useApp();
   const { recovery, streak, warning, today, week } = goalTimeline;
+  const [dismissedKey, setDismissedKey] = useState<string | null>(() => readDismissedWarning());
 
   const blocks: ReactNode[] = [];
+  const warningVisible = Boolean(warning && !compact && dismissedKey !== warning.key);
 
   if (recovery.pendingDays.length > 0) {
     const first = recovery.pendingDays[0];
     const dueToday = recovery.recoveryDaysRemaining === 0;
+    const suggestedToday = week.activeDaysRemaining > 0 ? week.cappedDailyMs : 0;
     blocks.push(
       <div
         key="pending"
@@ -133,9 +154,16 @@ export function RecoveryNotice({ compact = false }: { compact?: boolean }) {
             {fmtGoalDuration(recovery.pendingDeficitMs)} behind
           </p>
           <p className="text-[12.5px] text-mut mt-1 leading-snug">
-            Study <strong className="text-ink">{fmtGoalDuration(week.adjustedDailyMs)}</strong> today to get back on plan.
-            Finish above your requirement to recover {first.dayKey === today.dayKey ? "today" : fmtDate(first.dayStart)} —
-            your streak is frozen, and garden growth is paused until the deficit is cleared.{" "}
+            {suggestedToday > 0 ? (
+              <>
+                Aim for up to <strong className="text-ink">{fmtGoalDuration(suggestedToday)}</strong> today
+                {!week.attainable && " (your daily cap)"}.{" "}
+              </>
+            ) : (
+              <>No active study days left this week. </>
+            )}
+            Finish above your daily requirement to recover {first.dayKey === today.dayKey ? "today" : fmtDate(first.dayStart)} —
+            your streak is frozen and garden growth is paused until the deficit is cleared.{" "}
             {dueToday
               ? "The grace window closes today."
               : `${recovery.recoveryDaysRemaining} day${recovery.recoveryDaysRemaining === 1 ? "" : "s"} left (until ${fmtDate(
@@ -158,10 +186,10 @@ export function RecoveryNotice({ compact = false }: { compact?: boolean }) {
     );
   }
 
-  if (warning && !compact) {
+  if (warning && warningVisible) {
     blocks.push(
       <div
-        key="warning"
+        key={warning.key}
         className={`rounded-xl border p-3.5 flex items-start gap-3 ${
           warning.level === "high" ? "border-danger/35 bg-danger/6" : "border-study/35 bg-study/6"
         }`}
@@ -174,10 +202,38 @@ export function RecoveryNotice({ compact = false }: { compact?: boolean }) {
         >
           <I n="alert" className="h-[18px] w-[18px]" />
         </span>
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <p className="font-bold text-[13.5px] leading-tight">{warning.title}</p>
           <p className="text-[12.5px] text-mut mt-1 leading-snug">{warning.body}</p>
+          {!week.attainable && (
+            <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] font-mono tabular">
+              <span>
+                <span className="text-mut">Achievable max:</span>{" "}
+                <strong className="text-ink">{fmtGoalDuration(week.achievableMs)}</strong>
+              </span>
+              <span>
+                <span className="text-mut">Shortfall:</span>{" "}
+                <strong className="text-danger">{fmtGoalDuration(week.shortfallMs)}</strong>
+              </span>
+              <span>
+                <span className="text-mut">Daily cap:</span>{" "}
+                <strong className="text-ink">{fmtGoalDuration(week.dailyCapMs)}</strong>
+              </span>
+            </div>
+          )}
         </div>
+        <button
+          type="button"
+          className="icon-btn h-8 w-8 shrink-0 -mr-1 -mt-1"
+          onClick={() => {
+            saveDismissedWarning(warning.key);
+            setDismissedKey(warning.key);
+          }}
+          aria-label="Dismiss warning for this week"
+          title="Dismiss until status changes"
+        >
+          <I n="x" className="h-4 w-4" />
+        </button>
       </div>,
     );
   }

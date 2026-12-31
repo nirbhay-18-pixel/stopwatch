@@ -27,6 +27,7 @@ import {
   DEFAULT_SETTINGS,
   SETTINGS_KEY,
   cleanText,
+  download,
   fmtDur,
   getElapsed,
   segmentsOf,
@@ -102,6 +103,7 @@ import {
   deleteSubtaskState,
   moveSubtaskState,
   pauseTaskState,
+  removeSessionFocus,
   reopenTaskState,
   resumeTaskState,
   sanitizeTask,
@@ -317,6 +319,13 @@ async function ensureCategories(): Promise<Category[]> {
 }
 
 const GROWTH_TOAST_KEY = "tempo.growthToastAt";
+const TIMER_CHANNEL_NAME = "mytimer-active-timer";
+
+interface TimerSyncMessage {
+  sender: string;
+  scope: string;
+  timer: ActiveTimer | null;
+}
 
 export function AppProvider({
   children,
@@ -522,14 +531,24 @@ export function AppProvider({
   }, []);
 
   /* ------------------------------ toasts -------------------------------- */
+  const toastsRef = useRef<Toast[]>([]);
+  toastsRef.current = toasts;
+
   const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    setToasts((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      toastsRef.current = next;
+      return next;
+    });
   }, []);
 
   const toast = useCallback(
     (kind: Toast["kind"], msg: string) => {
+      if (toastsRef.current.some((t) => t.kind === kind && t.msg === msg)) return;
       const id = toastId.current++;
-      setToasts((prev) => [...prev.slice(-3), { id, kind, msg }]);
+      const next = [...toastsRef.current.slice(-3), { id, kind, msg }];
+      toastsRef.current = next;
+      setToasts(next);
       window.setTimeout(() => dismissToast(id), 4200);
     },
     [dismissToast],
@@ -808,16 +827,42 @@ export function AppProvider({
   }, [ready, syncAvailable]);
 
   /* ------------------------- live goal clock ----------------------------- */
+  const lastTzRef = useRef<string | null>(null);
   useEffect(() => {
     if (!ready) return;
-    const tick = () => setClockTick(Date.now());
+    const tick = () => {
+      try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        lastTzRef.current = tz;
+      } catch {
+        /* ignore */
+      }
+      setClockTick(Date.now());
+    };
     tick();
-    const id = window.setInterval(tick, 60_000);
+    const id = window.setInterval(() => {
+      let tzChanged = false;
+      try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (lastTzRef.current && tz !== lastTzRef.current) tzChanged = true;
+        lastTzRef.current = tz;
+      } catch {
+        /* ignore */
+      }
+      if (tzChanged) {
+        setClockTick(Date.now());
+      } else {
+        setClockTick(Date.now());
+      }
+    }, 60_000);
     const onVis = () => tick();
+    const onFocus = () => tick();
     document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", onFocus);
     return () => {
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", onFocus);
     };
   }, [ready]);
 
@@ -898,13 +943,94 @@ export function AppProvider({
     };
   }, [activeTimer]);
 
+  /* ----------------------- cross-tab timer sync -------------------------- */
+  const tabIdRef = useRef<string>(uid());
+  const timerChannelRef = useRef<BroadcastChannel | null>(null);
+  const scopeKey = userId ?? "guest";
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    let ch: BroadcastChannel | null = null;
+    try {
+      ch = new BroadcastChannel(TIMER_CHANNEL_NAME);
+      timerChannelRef.current = ch;
+      ch.onmessage = (ev: MessageEvent<TimerSyncMessage>) => {
+        const msg = ev.data;
+        if (!msg || msg.sender === tabIdRef.current || msg.scope !== scopeKey) return;
+        const incoming = msg.timer;
+        if (incoming && (incoming.status === "running" || incoming.status === "paused") && incoming.startedAt > 0) {
+          timerRef.current = incoming;
+          setActiveTimer(incoming);
+        } else {
+          timerRef.current = null;
+          setActiveTimer(null);
+        }
+      };
+    } catch {
+      /* BroadcastChannel unavailable */
+    }
+    return () => {
+      timerChannelRef.current = null;
+      try {
+        ch?.close();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, [scopeKey]);
+
+  /* Fallback: re-check IndexedDB activeTimer when a tab regains focus. */
+  useEffect(() => {
+    if (!ready) return;
+    const syncFromDb = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const stored = await dbGetMeta<ActiveTimer>("activeTimer");
+        const cur = timerRef.current;
+        if (!stored && cur) {
+          timerRef.current = null;
+          setActiveTimer(null);
+        } else if (
+          stored &&
+          (stored.status === "running" || stored.status === "paused") &&
+          stored.startedAt > 0 &&
+          (!cur ||
+            cur.startedAt !== stored.startedAt ||
+            cur.status !== stored.status ||
+            cur.accumulatedMs !== stored.accumulatedMs ||
+            cur.laps.length !== (Array.isArray(stored.laps) ? stored.laps.length : 0))
+        ) {
+          const normalized = { ...stored, laps: Array.isArray(stored.laps) ? stored.laps : [] };
+          timerRef.current = normalized;
+          setActiveTimer(normalized);
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+    document.addEventListener("visibilitychange", syncFromDb);
+    return () => document.removeEventListener("visibilitychange", syncFromDb);
+  }, [ready]);
+
   /* ----------------------- timer actions (persisted) ---------------------- */
-  const persistTimer = useCallback((t: ActiveTimer | null) => {
-    setActiveTimer(t);
-    timerRef.current = t;
-    if (t) dbSetMeta("activeTimer", t).catch(() => {});
-    else dbDeleteMeta("activeTimer").catch(() => {});
-  }, []);
+  const persistTimer = useCallback(
+    (t: ActiveTimer | null) => {
+      setActiveTimer(t);
+      timerRef.current = t;
+      if (t) dbSetMeta("activeTimer", t).catch(() => {});
+      else dbDeleteMeta("activeTimer").catch(() => {});
+      try {
+        timerChannelRef.current?.postMessage({
+          sender: tabIdRef.current,
+          scope: scopeKey,
+          timer: t,
+        } satisfies TimerSyncMessage);
+      } catch {
+        /* ignore */
+      }
+    },
+    [scopeKey],
+  );
 
   const beginTimer = useCallback(
     (t: ActiveTimer, message: string): boolean => {
@@ -969,10 +1095,10 @@ export function AppProvider({
         category: session.category,
         topic: session.topic,
         task: session.task,
-        timerType: session.timerType,
+        timerType: "stopwatch",
         startedAt: now,
         resumeAt: now,
-        accumulatedMs: session.duration,
+        accumulatedMs: 0,
         pausedAt: null,
         countdownMs: 0,
         status: "running",
@@ -1027,15 +1153,7 @@ export function AppProvider({
         t.activity.some((a) => a.type === "focus" && a.sessionId === sessionId),
       );
       for (const task of affected) {
-        const next: Task = {
-          ...task,
-          activity: task.activity.filter((a) => !(a.type === "focus" && a.sessionId === sessionId)),
-          updatedAt: Date.now(),
-        };
-        next.actualFocusMs = next.activity
-          .filter((a) => a.type === "focus")
-          .reduce((sum, a) => sum + Math.max(0, a.durationMs ?? 0), 0);
-        persistTask(next);
+        persistTask(removeSessionFocus(task, sessionId));
       }
     },
     [persistTask],
@@ -1567,7 +1685,7 @@ export function AppProvider({
     }
 
     if (t.continuesSessionId) {
-      const existing = sessions.find((s) => s.id === t.continuesSessionId);
+      const existing = sessionsRef.current.find((s) => s.id === t.continuesSessionId);
       if (existing) {
         const segments = segmentsOf(existing);
         const newSegment: Segment = {
@@ -1603,7 +1721,9 @@ export function AppProvider({
         } catch {
           toast("error", "Saved in memory, but writing to the local database failed.");
         }
-        setSessions((prev) => [updated, ...prev.filter((s) => s.id !== updated.id)]);
+        const nextSessions = [updated, ...sessionsRef.current.filter((s) => s.id !== updated.id)];
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
         applySessionToTask(updated);
         toast("success", `Continued · ${t.category} · +${fmtDur(duration)} · total ${fmtDur(updated.duration)}`);
         return updated;
@@ -1616,11 +1736,13 @@ export function AppProvider({
     } catch {
       toast("error", "Saved in memory, but writing to the local database failed.");
     }
-    setSessions((prev) => [session, ...prev]);
+    const nextSessions = [session, ...sessionsRef.current];
+    sessionsRef.current = nextSessions;
+    setSessions(nextSessions);
     applySessionToTask(session);
     toast("success", `Saved · ${t.category} · ${fmtDur(duration)}`);
     return session;
-  }, [appendPomodoroLog, applySessionToTask, buildSession, clearTimer, sessions, toast]);
+  }, [appendPomodoroLog, applySessionToTask, buildSession, clearTimer, toast]);
 
   /* Countdown reaching 0 — exact end instant derived from timestamps. */
   finishCountdownRef.current = () => {
@@ -1645,7 +1767,9 @@ export function AppProvider({
       if (meta.phase === "focus") {
         const session = buildSession(t, endedAt, duration);
         dbPut("sessions", session).catch(() => {});
-        setSessions((prev) => [session, ...prev]);
+        const nextSessions = [session, ...sessionsRef.current];
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
         applySessionToTask(session);
         setTimesUp(session);
       }
@@ -1676,7 +1800,9 @@ export function AppProvider({
     const session = buildSession(t, endedAt, t.countdownMs);
     clearTimer();
     dbPut("sessions", session).catch(() => {});
-    setSessions((prev) => [session, ...prev]);
+    const nextSessions = [session, ...sessionsRef.current];
+    sessionsRef.current = nextSessions;
+    setSessions(nextSessions);
     applySessionToTask(session);
     setTimesUp(session);
     if (settingsRef.current.timerSound) completeChime("countdown", { vibrate: true });
@@ -1696,9 +1822,11 @@ export function AppProvider({
     async (s: Session) => {
       const next: Session = { ...s, updatedAt: Date.now() };
       await dbPut("sessions", next);
-      setSessions((prev) =>
-        [next, ...prev.filter((x) => x.id !== next.id)].sort((a, b) => b.startedAt - a.startedAt),
+      const updated = [next, ...sessionsRef.current.filter((x) => x.id !== next.id)].sort(
+        (a, b) => b.startedAt - a.startedAt,
       );
+      sessionsRef.current = updated;
+      setSessions(updated);
       applySessionToTask(next);
       toast("success", "Session updated.");
     },
@@ -1708,7 +1836,9 @@ export function AppProvider({
   const deleteSession = useCallback(
     async (id: string) => {
       await dbDelete("sessions", id);
-      setSessions((prev) => prev.filter((x) => x.id !== id));
+      const remaining = sessionsRef.current.filter((x) => x.id !== id);
+      sessionsRef.current = remaining;
+      setSessions(remaining);
       removeSessionFromTasks(id);
       addTombstone("sessions", id);
       toast("info", "Session deleted.");
@@ -1771,23 +1901,13 @@ export function AppProvider({
       growthEvents: garden.growthEvents,
     };
     const blobText = JSON.stringify(payload, null, 2);
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([blobText], { type: "application/json" }));
-    a.download = "study-tracker-backup.json";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    download("study-tracker-backup.json", blobText, "application/json");
     toast("success", "Backup exported · study-tracker-backup.json");
   }, [sessions, categories, settings, tasks, garden, goalConfig, pomodoroConfig, toast]);
 
   const exportCSV = useCallback(() => {
     const csv = sessionsToCSV(sessions);
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    a.download = "study-tracker-sessions.csv";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    download("study-tracker-sessions.csv", csv, "text/csv;charset=utf-8");
     toast("success", "CSV exported · study-tracker-sessions.csv");
   }, [sessions, toast]);
 

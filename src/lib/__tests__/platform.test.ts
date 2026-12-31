@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { uid, type Session } from "../core";
+import { parseBackup, uid, type Session } from "../core";
 import {
   addSubtaskState,
   completeTaskState,
@@ -435,5 +435,42 @@ describe("analytics", () => {
     expect(physics.share).toBeCloseTo(120 / 220);
     expect(physics.chapters.map((c) => c.chapter)).toEqual(["Vectors", "Optics"]);
     expect(physics.chapters[0].ms).toBe(90 * 60_000);
+  });
+});
+
+describe("backup parsing", () => {
+  it("preserves valid multi-segment history and updatedAt timestamps", () => {
+    const start1 = 1_700_000_000_000;
+    const end1 = start1 + 1_800_000;
+    const start2 = start1 + 86_400_000;
+    const end2 = start2 + 1_800_000;
+    const payload = JSON.stringify({
+      app: "tempo-tracker",
+      version: 2,
+      categories: [],
+      sessions: [
+        {
+          id: "multi-1",
+          mode: "study",
+          category: "Physics",
+          topic: "Optics",
+          task: "",
+          timerType: "stopwatch",
+          startedAt: start1,
+          endedAt: end2,
+          duration: 3_600_000,
+          pausedMs: 0,
+          updatedAt: end2 + 500,
+          segments: [
+            { startedAt: start1, endedAt: end1, duration: 1_800_000, pausedMs: 0 },
+            { startedAt: start2, endedAt: end2, duration: 1_800_000, pausedMs: 0 },
+          ],
+        },
+      ],
+    });
+    const parsed = parseBackup(payload);
+    expect(parsed.sessions).toHaveLength(1);
+    expect(parsed.sessions[0].segments).toHaveLength(2);
+    expect(parsed.sessions[0].updatedAt).toBe(end2 + 500);
   });
 });

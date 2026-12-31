@@ -5,7 +5,7 @@
    so a session can never be counted twice.
    --------------------------------------------------------------------------- */
 
-import { cleanText, fmtDur, uid, type Session } from "./core";
+import { cleanText, fmtDur, nextDayStart, startOfDay, uid, type Session } from "./core";
 
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
 export type TaskStatus = "pending" | "scheduled" | "in_progress" | "paused" | "completed" | "overdue";
@@ -261,10 +261,8 @@ export function overdueTasks(tasks: Task[], now: number): Task[] {
 }
 
 export function todaysPriorities(tasks: Task[], now: number): Task[] {
-  const dayStart = new Date(now);
-  dayStart.setHours(0, 0, 0, 0);
-  const start = dayStart.getTime();
-  const end = start + 86_400_000;
+  const start = startOfDay(now);
+  const end = nextDayStart(start);
   const dueToday = tasks.filter(
     (t) =>
       t.status !== "completed" &&

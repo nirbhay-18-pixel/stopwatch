@@ -4,11 +4,13 @@ import { useNav } from "../state/nav";
 import { Btn, EmptyState, I } from "../components/ui";
 import { StatusBadge } from "../components/goal";
 import {
+  addDays,
   dayKey,
   fmtDate,
   fmtDayShort,
   fmtDur,
   isToday,
+  nextDayStart,
   segmentsOf,
   startOfDay,
   startOfMonth,
@@ -16,7 +18,7 @@ import {
   type Mode,
   type Session,
 } from "../lib/core";
-import { DAY_LABELS, DAY_MS, fmtGoalDuration, type GoalDay } from "../lib/goals";
+import { fmtGoalDuration, type GoalDay } from "../lib/goals";
 import { consistency, pomodoroInRange, subjectBreakdown } from "../lib/analytics";
 
 type Period = "today" | "yesterday" | "week" | "month" | "all";
@@ -31,16 +33,18 @@ const PERIODS: Array<{ v: Period; label: string }> = [
 
 function periodRange(p: Period, now: number): { from: number; to: number } {
   switch (p) {
-    case "today":
-      return { from: startOfDay(now), to: now + 1 };
+    case "today": {
+      const start = startOfDay(now);
+      return { from: start, to: nextDayStart(start) };
+    }
     case "yesterday": {
       const today = startOfDay(now);
-      return { from: today - DAY_MS, to: today };
+      return { from: addDays(today, -1), to: today };
     }
     case "week":
-      return { from: startOfWeek(now), to: now + 1 };
+      return { from: startOfWeek(now), to: nextDayStart(now) };
     case "month":
-      return { from: startOfMonth(now), to: now + 1 };
+      return { from: startOfMonth(now), to: nextDayStart(now) };
     default:
       return { from: 0, to: Number.MAX_SAFE_INTEGER };
   }
@@ -50,8 +54,10 @@ function inPeriod(s: Session, p: Period, now: number): boolean {
   switch (p) {
     case "today":
       return isToday(s.startedAt, now);
-    case "yesterday":
-      return s.startedAt >= startOfDay(now) - DAY_MS && s.startedAt < startOfDay(now);
+    case "yesterday": {
+      const today = startOfDay(now);
+      return s.startedAt >= addDays(today, -1) && s.startedAt < today;
+    }
     case "week":
       return s.startedAt >= startOfWeek(now);
     case "month":
@@ -81,7 +87,7 @@ export function StatsView() {
   const { sessions, goalTimeline, goalConfig, pomodoroLogs } = useApp();
   const nav = useNav();
   const [period, setPeriod] = useState<Period>("week");
-  const now = Date.now();
+  const now = goalTimeline.today.dayStart;
   const range = useMemo(() => periodRange(period, now), [period, now]);
 
   const list = useMemo(() => sessions.filter((s) => inPeriod(s, period, now)), [sessions, period, now]);
@@ -136,7 +142,7 @@ export function StatsView() {
     const today = startOfDay(now);
     const out: Array<{ ts: number; key: string; goal?: GoalDay }> = [];
     for (let i = 29; i >= 0; i--) {
-      const ts = startOfDay(today - i * DAY_MS + DAY_MS / 2);
+      const ts = addDays(today, -i);
       const key = dayKey(ts);
       out.push({ ts, key, goal: goalTimeline.byKey.get(key) });
     }
@@ -151,7 +157,7 @@ export function StatsView() {
     const base = startOfDay(now);
     const out: Array<{ ts: number; key: string; studyMs: number; totalMs: number; goal?: GoalDay }> = [];
     for (let i = 13; i >= 0; i--) {
-      const ts = startOfDay(base - i * DAY_MS + DAY_MS / 2);
+      const ts = addDays(base, -i);
       const key = dayKey(ts);
       const goal = goalTimeline.byKey.get(key);
       const totalMs = sessions.reduce((a, s) => (dayKey(s.startedAt) === key ? a + s.duration : a), 0);
@@ -270,7 +276,7 @@ export function StatsView() {
               <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-danger/70" /> missed</span>
             </p>
           </div>
-          <div className="grid grid-cols-[repeat(30,minmax(0,1fr))] gap-1" role="img" aria-label="Thirty day goal status strip">
+          <div className="grid grid-cols-[repeat(30,minmax(0,1fr))] gap-[2px] sm:gap-1" role="img" aria-label="Thirty day goal status strip">
             {last30.map(({ key, goal, ts }) => {
               const status = goal?.status ?? "pending";
               const fill =

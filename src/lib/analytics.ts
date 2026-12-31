@@ -4,8 +4,8 @@
    the goal timeline so the UI never invents its own math.
    --------------------------------------------------------------------------- */
 
-import { dayKey, startOfDay, type Session } from "./core";
-import { DAY_MS, type GoalTimeline } from "./goals";
+import { addDays, dayKey, nextDayStart, startOfDay, type Session } from "./core";
+import { type GoalTimeline } from "./goals";
 import { isTaskOverdue, type Task } from "./tasks";
 import { pomodoroStats, type PomodoroLog, type PomodoroStats } from "./pomodoro";
 
@@ -88,7 +88,7 @@ export interface TaskSummary {
 
 export function taskSummary(tasks: Task[], now = Date.now()): TaskSummary {
   const dayStart = startOfDay(now);
-  const dayEnd = dayStart + DAY_MS;
+  const dayEnd = nextDayStart(dayStart);
   let completed = 0;
   let overdue = 0;
   let inProgress = 0;
@@ -153,7 +153,7 @@ export function recentDayBars(
   }
   const out: DayBar[] = [];
   for (let i = count - 1; i >= 0; i--) {
-    const ts = startOfDay(today - i * DAY_MS + DAY_MS / 2);
+    const ts = addDays(today, -i);
     const key = dayKey(ts);
     const goalDay = timeline.byKey.get(key);
     const studyMs = goalDay?.studyMs ?? 0;
@@ -183,7 +183,7 @@ export interface Consistency {
 }
 
 export function consistency(timeline: GoalTimeline, days: number, now = Date.now()): Consistency {
-  const cutoff = startOfDay(now) - (days - 1) * DAY_MS - 1;
+  const cutoff = addDays(startOfDay(now), -(days - 1)) - 1;
   const windowDays = timeline.days.filter((d) => d.dayStart >= cutoff && d.isActive && !d.isFree);
   const qualifying = windowDays.filter((d) => d.status === "complete" || d.status === "recovered").length;
   return {

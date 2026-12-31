@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp, useNow } from "../state/AppContext";
 import { useNav } from "../state/nav";
 import { CategoryPicker } from "../components/CategoryPicker";
@@ -39,7 +39,7 @@ function ClockDigits({ ms, running, color }: { ms: number; running: boolean; col
     <div
       role="timer"
       aria-label={fmtDurLong(ms)}
-      className={`font-mono font-extrabold tabular leading-none tracking-[-0.03em] text-[52px] sm:text-[72px] flex items-baseline justify-center ${running ? "lcd-run" : ""}`}
+      className={`font-mono font-extrabold tabular leading-none tracking-[-0.03em] text-[38px] min-[380px]:text-[52px] sm:text-[72px] flex items-baseline justify-center ${running ? "lcd-run" : ""}`}
       style={{ color }}
     >
       <span>{pad2(Math.min(h, 99))}</span>
@@ -285,20 +285,33 @@ export function TimerView() {
     if (!list.some((c) => c.name === category)) setCategory(list[0]?.name ?? "");
   }, [ready, categories, mode, category]);
 
-  /* keyboard shortcuts — only when not typing in an input */
+  /* keep latest handleStart in a ref so keyboard shortcuts never use stale values */
+  const handleStartRef = useRef<() => void>(() => {});
+
+  /* keyboard shortcuts — only when not typing or focusing interactive controls */
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      // Don't intercept if user is typing in an input/textarea
-      const target = e.target as HTMLElement;
-      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable) {
-        return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          tag === "BUTTON" ||
+          tag === "A" ||
+          target.isContentEditable ||
+          target.getAttribute("role") === "button"
+        ) {
+          return;
+        }
       }
 
       // Space = start/pause
       if (e.code === "Space") {
         e.preventDefault();
         if (!active) {
-          handleStart();
+          handleStartRef.current();
         } else if (running) {
           app.pauseTimer();
         } else {
@@ -368,6 +381,7 @@ export function TimerView() {
       ...(mode === "study" && linkedTask ? { taskId: linkedTask.id } : {}),
     });
   };
+  handleStartRef.current = handleStart;
 
   const stopLabel = pomoActive
     ? pomoActive.phase === "focus"

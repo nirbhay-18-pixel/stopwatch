@@ -273,7 +273,7 @@ function MobileNav({ view, go }: { view: View; go: (v: View) => void }) {
       style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
       aria-label="Main navigation"
     >
-      <div className="grid grid-cols-8">
+      <div className="flex overflow-x-auto" style={{ scrollbarWidth: "none" }}>
         {NAV.map((n) => {
           const on = view === n.v;
           const isTimer = n.v === "timer";
@@ -284,13 +284,13 @@ function MobileNav({ view, go }: { view: View; go: (v: View) => void }) {
               onClick={() => go(n.v)}
               aria-current={on ? "page" : undefined}
               aria-label={n.label}
-              className={`relative flex flex-col items-center gap-[3px] pt-2.5 pb-2 min-w-0 transition-colors ${
+              className={`relative flex-1 min-w-[56px] flex flex-col items-center gap-[3px] pt-2.5 pb-2 px-1 transition-colors shrink-0 ${
                 on ? "text-pine" : "text-mut active:text-ink"
               }`}
             >
               {on && <span className="absolute top-0 h-[3px] w-7 rounded-b-full bg-pine" />}
               <I n={n.icon} className="h-[20px] w-[20px]" />
-              <span className="text-[8.5px] sm:text-[9.5px] font-bold leading-none tracking-tight">{n.short}</span>
+              <span className="text-[9.5px] font-bold leading-none tracking-tight whitespace-nowrap">{n.short}</span>
               {isTimer && hasActiveTimer && (
                 <span className="absolute top-1 right-1.5 flex h-2 w-2">
                   <span className="pulse-dot absolute inline-flex h-full w-full rounded-full bg-pine" />

@@ -478,6 +478,11 @@ function EditSessionModal({ session, onClose }: { session: Session; onClose: () 
     }
     setBusy(true);
     try {
+      const endedAt = startedAt + duration + session.pausedMs;
+      const timingChanged = startedAt !== session.startedAt || duration !== session.duration;
+      const nextSegments = timingChanged
+        ? [{ startedAt, endedAt, duration, pausedMs: session.pausedMs }]
+        : session.segments;
       await updateSession({
         ...session,
         mode,
@@ -486,8 +491,9 @@ function EditSessionModal({ session, onClose }: { session: Session; onClose: () 
         task: task.trim(),
         timerType,
         startedAt,
-        endedAt: startedAt + duration + session.pausedMs,
+        endedAt,
         duration,
+        ...(nextSegments ? { segments: nextSegments } : {}),
         ...(mode === "other" ? { taskId: undefined, pomodoro: undefined } : {}),
       });
       onClose();

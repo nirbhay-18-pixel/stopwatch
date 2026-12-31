@@ -191,9 +191,13 @@ export function DashboardView() {
     pomodoroStatsToday,
   } = app;
   const nav = useNav();
-  const now = useNow(activeTimer !== null);
+  const liveNow = useNow(activeTimer !== null);
+  const now = activeTimer ? liveNow : Math.max(liveNow, goalTimeline.today.dayStart);
   const [inspectKey, setInspectKey] = useState<string | null>(null);
-  const today = useMemo(() => sessions.filter((s) => isToday(s.startedAt, now)), [sessions, now]);
+  const today = useMemo(
+    () => sessions.filter((s) => isToday(s.startedAt, now)),
+    [sessions, goalTimeline.today.dayStart, activeTimer !== null],
+  );
 
   const todayMs = sum(today);
   const studyToday = today.filter((s) => s.mode === "study");
@@ -387,7 +391,11 @@ export function DashboardView() {
             <p className="text-[13px] text-mut">/ {fmtGoalDuration(gt.week.targetMs)}</p>
           </div>
           <div className="mt-3">
-            <MeterBar value={gt.week.percent / 100} color={gt.week.onTrack ? "bg-pine" : "bg-study"} height="h-2.5" />
+            <MeterBar
+              value={gt.week.percent / 100}
+              color={!gt.week.attainable ? "bg-danger/80" : gt.week.onTrack ? "bg-pine" : "bg-study"}
+              height="h-2.5"
+            />
             <div className="mt-2 flex items-center justify-between text-[11.5px] text-mut">
               <span>{Math.round(gt.week.percent)}% of weekly target</span>
               <span>{gt.week.completeDays}/{gt.week.activeDaysTotal} days complete</span>
@@ -395,14 +403,24 @@ export function DashboardView() {
           </div>
           <div className="mt-auto pt-4 grid grid-cols-2 gap-2">
             <div className="rounded-lg bg-raise/60 px-3 py-2">
-              <p className="tick-label">Still needed</p>
-              <p className="mt-1 font-mono font-bold text-[15px] tabular">{fmtGoalDuration(gt.week.remainingMs)}</p>
+              <p className="tick-label">{gt.week.attainable ? "Still needed" : "Achievable max"}</p>
+              <p className="mt-1 font-mono font-bold text-[15px] tabular">
+                {gt.week.attainable ? fmtGoalDuration(gt.week.remainingMs) : fmtGoalDuration(gt.week.achievableMs)}
+              </p>
             </div>
             <div className="rounded-lg bg-raise/60 px-3 py-2">
-              <p className="tick-label">Per day now</p>
-              <p className="mt-1 font-mono font-bold text-[15px] tabular">{fmtGoalDuration(gt.week.adjustedDailyMs)}</p>
+              <p className="tick-label">{gt.week.attainable ? "Per day now" : "Capped / day"}</p>
+              <p className={`mt-1 font-mono font-bold text-[15px] tabular ${!gt.week.attainable ? "text-danger" : ""}`}>
+                {fmtGoalDuration(gt.week.cappedDailyMs)}
+              </p>
             </div>
           </div>
+          {!gt.week.attainable && (
+            <p className="mt-2 text-[11px] text-danger font-semibold">
+              Weekly target unreachable within your {fmtGoalDuration(gt.week.dailyCapMs)} daily cap (
+              {fmtGoalDuration(gt.week.shortfallMs)} short).
+            </p>
+          )}
           {gt.week.prorated && (
             <p className="mt-2 text-[11px] text-mut">
               First week is prorated from the day tracking began ({fmtGoalDuration(gt.week.fullTargetMs)} full target).
@@ -422,7 +440,8 @@ export function DashboardView() {
             Full heatmap
           </Btn>
         </div>
-        <div className="grid grid-cols-7 gap-1.5 sm:gap-2.5">
+        <div className="overflow-x-auto -mx-1 px-1 pb-1">
+        <div className="grid grid-cols-7 gap-1.5 sm:gap-2.5 min-w-[440px] sm:min-w-0">
           {weekDays.map(({ ts, key, goal }) => {
             const isTod = isToday(ts, now);
             const status = goal?.status ?? "pending";
@@ -466,6 +485,7 @@ export function DashboardView() {
               </button>
             );
           })}
+        </div>
         </div>
       </section>
 
@@ -604,7 +624,7 @@ export function DashboardView() {
             </div>
             <p className="text-[11.5px] text-mut text-right">
               <span className="inline-flex items-center gap-1.5"><span className="inline-block w-2.5 h-2.5 rounded-sm bg-pine/70" /> study</span>
-              <span className="block mt-1 inline-flex items-center gap-1.5"><span className="inline-block w-2.5 h-0.5 bg-study" /> requirement</span>
+              <span className="flex items-center justify-end gap-1.5 mt-1"><span className="inline-block w-2.5 h-0.5 bg-study" /> requirement</span>
             </p>
           </div>
           <div className="h-44 flex items-end gap-2 sm:gap-3" role="img" aria-label="Bar chart of study time versus requirement for the last seven days">

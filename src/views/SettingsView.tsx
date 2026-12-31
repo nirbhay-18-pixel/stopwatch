@@ -102,15 +102,15 @@ function Row({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-3.5 py-3.5 first:pt-0 last:pb-0">
+    <div className="flex flex-wrap sm:flex-nowrap items-center gap-3.5 py-3.5 first:pt-0 last:pb-0">
       <span className="h-10 w-10 rounded-lg bg-raise text-mut grid place-items-center shrink-0">
         <I n={icon} className="h-[18px] w-[18px]" />
       </span>
-      <div className="flex-1 min-w-0">
+      <div className="flex-1 min-w-[160px]">
         <p className="font-semibold text-[14px] leading-tight">{title}</p>
         <p className="text-[12.5px] text-mut mt-0.5 leading-snug">{desc}</p>
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="shrink-0 w-full sm:w-auto flex justify-end">{children}</div>
     </div>
   );
 }
@@ -167,15 +167,15 @@ export function SettingsView() {
       {/* appearance */}
       <section className="card p-5" aria-label="Appearance">
         <h2 className="font-display font-bold text-[16px] tracking-tight mb-4">Appearance</h2>
-        <div className="flex items-center gap-3.5">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-3.5">
           <span className="h-10 w-10 rounded-lg bg-raise text-mut grid place-items-center shrink-0">
             <I n={app.settings.theme === "dark" ? "moon" : app.settings.theme === "light" ? "sun" : "monitor"} className="h-[18px] w-[18px]" />
           </span>
-          <div className="flex-1">
+          <div className="flex-1 min-w-[160px]">
             <p className="font-semibold text-[14px] leading-tight">Theme</p>
             <p className="text-[12.5px] text-mut mt-0.5">Light, dark, or follow your system.</p>
           </div>
-          <div className="w-[240px] max-w-full">
+          <div className="w-full sm:w-[240px]">
             <Segmented
               size="sm"
               ariaLabel="Theme"
@@ -199,7 +199,7 @@ export function SettingsView() {
         <h2 className="font-display font-bold text-[16px] tracking-tight mb-2">Defaults for new sessions</h2>
         <div className="divide-y divide-line">
           <Row icon="book" title="Default mode" desc="Preselected when you open the timer.">
-            <div className="w-[190px]">
+            <div className="w-full sm:w-[190px]">
               <Segmented
                 size="sm"
                 ariaLabel="Default mode"
@@ -213,7 +213,7 @@ export function SettingsView() {
             </div>
           </Row>
           <Row icon="timer" title="Default timer" desc="Stopwatch counts up, countdown ends on its own.">
-            <div className="w-[230px]">
+            <div className="w-full sm:w-[230px]">
               <Segmented
                 size="sm"
                 ariaLabel="Default timer type"
@@ -449,10 +449,23 @@ export function SettingsView() {
                 {Math.max(app.goalTimeline.streak.longest, app.streakRecord?.longest ?? 0)} days
               </p>
             </div>
-            {app.goalTimeline.warning && (
+            {!app.goalTimeline.week.attainable && (
+              <p className="w-full text-[12px] font-semibold text-danger flex items-start gap-1.5">
+                <I n="alert" className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  This week&rsquo;s target ({fmtGoalDuration(app.goalTimeline.week.targetMs)}) exceeds what&rsquo;s achievable
+                  with your {fmtGoalDuration(app.goalTimeline.week.dailyCapMs)} daily cap. Achievable max:{" "}
+                  {fmtGoalDuration(app.goalTimeline.week.achievableMs)} ({fmtGoalDuration(app.goalTimeline.week.shortfallMs)}{" "}
+                  short).
+                </span>
+              </p>
+            )}
+            {app.goalTimeline.week.attainable && app.goalTimeline.warning && (
               <p className="w-full text-[12px] font-semibold text-study flex items-start gap-1.5">
-                <I n="alert" className="h-4 w-4 shrink-0" />
-                {app.goalTimeline.warning.title} — {app.goalTimeline.warning.body}
+                <I n="alert" className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  {app.goalTimeline.warning.title} — {app.goalTimeline.warning.body}
+                </span>
               </p>
             )}
           </div>

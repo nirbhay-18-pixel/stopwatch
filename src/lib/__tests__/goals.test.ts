@@ -233,13 +233,115 @@ describe("recovery, grace period and streak state machine", () => {
     expect(tl.streak.resets).toBe(1);
   });
 
-  it("warns when recovery exceeds the configured daily cap", () => {
+  it("warns when recovery exceeds the configured daily cap and never suggests an impossible duration", () => {
     const sessions = [study(5, 0.5)];
     const tl = buildGoalTimeline(sessions, DEFAULT_GOAL_CONFIG, D(7, 12));
     near(tl.week.adjustedDailyMs, 69.5 / 5);
     expect(tl.week.adjustedDailyMs).toBeGreaterThan(12 * HOUR_MS);
+    expect(tl.week.attainable).toBe(false);
+    expect(tl.week.cappedDailyMs).toBe(12 * HOUR_MS);
+    near(tl.week.achievableMs, 0.5 + 5 * 12);
+    near(tl.week.shortfallMs, 70 - (0.5 + 5 * 12));
+    expect(tl.week.onTrack).toBe(false);
     expect(tl.warning).not.toBeNull();
     expect(tl.warning!.level).toBe("high");
+    expect(tl.warning!.code).toBe("unattainable_week");
+    expect(tl.warning!.body).toContain("12h");
+    expect(tl.warning!.body).not.toContain("13h 54m");
+  });
+
+  it("handles 0 remaining active days gracefully without absurd daily suggestions", () => {
+    const sixDayWeek: GoalConfig = {
+      ...DEFAULT_GOAL_CONFIG,
+      weeklyTargetMs: 60 * HOUR_MS,
+      activeDays: [1, 2, 3, 4, 5, 6], // Sunday rest
+    };
+    const tl = buildGoalTimeline([study(5, 10)], sixDayWeek, D(11, 14));
+    expect(tl.week.activeDaysRemaining).toBe(0);
+    expect(tl.week.adjustedDailyMs).toBe(0);
+    expect(tl.week.cappedDailyMs).toBe(0);
+    expect(tl.week.attainable).toBe(false);
+    near(tl.week.achievableMs, 10);
+    near(tl.week.shortfallMs, 50);
+    expect(tl.warning?.code).toBe("unattainable_week");
+    expect(tl.warning?.title).toMatch(/not reachable/i);
+  });
+
+  it("keeps heavy recovery within daily cap attainable with a medium warning", () => {
+    const config: GoalConfig = {
+      ...DEFAULT_GOAL_CONFIG,
+      dailyTargetMs: 6 * HOUR_MS,
+      weeklyTargetMs: 42 * HOUR_MS,
+      maxRecoveryPerDayMs: 12 * HOUR_MS,
+    };
+    // Monday studied 0.5h → 41.5h left over 6 days = 6.9h (normal).
+    // Wait until Thursday (4 days left: Thu, Fri, Sat, Sun) with 5h done → 37h / 4 = 9.25h (> 1.5×6h = 9h, <= 12h cap).
+    const tl = buildGoalTimeline([study(5, 5)], config, D(8, 9));
+    expect(tl.week.attainable).toBe(true);
+    near(tl.week.cappedDailyMs, 37 / 4);
+    expect(tl.warning).not.toBeNull();
+    expect(tl.warning!.code).toBe("heavy_recovery");
+    expect(tl.warning!.level).toBe("medium");
+  });
+
+  it("produces stable warning keys for deduplication and changes when cap or week changes", () => {
+    const sessions = [study(5, 0.5)];
+    const a = buildGoalTimeline(sessions, DEFAULT_GOAL_CONFIG, D(7, 12));
+    const b = buildGoalTimeline(sessions, DEFAULT_GOAL_CONFIG, D(7, 18));
+    const diffCap = buildGoalTimeline(
+      sessions,
+      { ...DEFAULT_GOAL_CONFIG, maxRecoveryPerDayMs: 10 * HOUR_MS },
+      D(7, 12),
+    );
+    expect(a.warning?.key).toBeTruthy();
+    expect(a.warning?.key).toBe(b.warning?.key);
+    expect(a.warning?.key).not.toBe(diffCap.warning?.key);
+  });
+
+  it("recalculates accurately when sessions are added, edited, or deleted", () => {
+    const s1 = study(5, 6);
+    const added = buildGoalTimeline([s1], DEFAULT_GOAL_CONFIG, D(6, 12));
+    near(added.week.remainingMs, 64);
+
+    // Edit s1 from 6h → 10h
+    const editedS1: Session = { ...s1, duration: 10 * HOUR_MS, endedAt: s1.startedAt + 10 * HOUR_MS };
+    const edited = buildGoalTimeline([editedS1], DEFAULT_GOAL_CONFIG, D(6, 12));
+    near(edited.week.remainingMs, 60);
+    expect(edited.byKey.get(key(5))!.status).toBe("complete");
+
+    // Delete s1
+    const deleted = buildGoalTimeline([], DEFAULT_GOAL_CONFIG, D(6, 12));
+    expect(deleted.week.studyMs).toBe(0);
+    expect(deleted.recovery.pendingDays).toHaveLength(0);
+  });
+
+  it("handles week boundary transitions cleanly (Sunday → Monday)", () => {
+    // Full week complete Mon 5–Sun 11
+    const week1 = [5, 6, 7, 8, 9, 10, 11].map((d) => study(d, 10));
+    const sunday = buildGoalTimeline(week1, DEFAULT_GOAL_CONFIG, D(11, 22));
+    expect(sunday.week.remainingMs).toBe(0);
+    expect(sunday.streak.current).toBe(7);
+
+    // Monday morning Jan 12: new week starts fresh with full 70h target, streak stays 7
+    const monday = buildGoalTimeline(week1, DEFAULT_GOAL_CONFIG, D(12, 8));
+    expect(monday.week.studyMs).toBe(0);
+    near(monday.week.targetMs, 70);
+    near(monday.week.remainingMs, 70);
+    expect(monday.week.activeDaysRemaining).toBe(7);
+    expect(monday.week.attainable).toBe(true);
+    expect(monday.warning).toBeNull();
+    expect(monday.streak.current).toBe(7);
+  });
+
+  it("handles malformed or open-ended segments in sessionStudySlices without NaN", () => {
+    const start = D(5, 9);
+    const s = makeSession(start, HOUR_MS, {
+      endedAt: start + HOUR_MS,
+      segments: [{ startedAt: start, endedAt: start - 1000, duration: HOUR_MS, pausedMs: 0 }],
+    });
+    const slices = sessionStudySlices(s);
+    expect(slices.size).toBe(0);
+    expect(Number.isFinite(buildStudyDayMap([s]).get(key(5)) ?? 0)).toBe(true);
   });
 });
 

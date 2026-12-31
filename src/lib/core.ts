@@ -467,6 +467,29 @@ export function parseBackup(text: string): BackupPayload {
     laps.forEach((l, i) => {
       l.lapNumber = i + 1;
     });
+    /* Preserve valid segments from backups so multi-segment history survives export/import. */
+    const rawSegments = Array.isArray((r as { segments?: unknown }).segments)
+      ? ((r as { segments: unknown[] }).segments)
+      : [];
+    const segments: Segment[] = [];
+    for (const rs of rawSegments) {
+      if (!rs || typeof rs !== "object") continue;
+      const o = rs as Partial<Segment>;
+      const sStart = Number(o.startedAt);
+      const sDur = Number(o.duration);
+      const sPaused = Number(o.pausedMs);
+      if (!Number.isFinite(sStart) || sStart <= 0) continue;
+      const safeDur = Number.isFinite(sDur) && sDur >= 0 ? sDur : 0;
+      const safePaused = Number.isFinite(sPaused) && sPaused >= 0 ? sPaused : 0;
+      const sEnd = o.endedAt == null ? null : Number(o.endedAt);
+      segments.push({
+        startedAt: sStart,
+        endedAt: sEnd != null && Number.isFinite(sEnd) && sEnd >= sStart ? sEnd : sStart + safeDur + safePaused,
+        duration: safeDur,
+        pausedMs: safePaused,
+      });
+    }
+    const updatedAtRaw = Number((r as { updatedAt?: unknown }).updatedAt);
     sessions.push({
       id: typeof r.id === "string" && r.id ? r.id : uid(),
       mode,
@@ -478,10 +501,12 @@ export function parseBackup(text: string): BackupPayload {
       endedAt,
       duration,
       pausedMs,
+      ...(segments.length > 0 ? { segments } : {}),
       ...(laps.length > 0 ? { laps } : {}),
       ...(typeof r.taskId === "string" && r.taskId ? { taskId: r.taskId } : {}),
       ...(r.pomodoro === true ? { pomodoro: true, pomodoroPhase: "focus" as const } : {}),
       createdAt: Number.isFinite(Number(r.createdAt)) ? Number(r.createdAt) : now,
+      ...(Number.isFinite(updatedAtRaw) && updatedAtRaw > 0 ? { updatedAt: updatedAtRaw } : {}),
     });
   }
   const categories: Category[] = [];
