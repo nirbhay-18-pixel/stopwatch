@@ -1,0 +1,823 @@
+/* ---------------------------------------------------------------------------
+   Persistent app-level YouTube Study Player & independent Tracking Context.
+
+   Key invariant:
+   * The single YouTube IFrame Player lives in a fixed container mounted ONCE
+     inside `Shell` — NEVER inside the routed `<StudySourcesView />`, and
+     NEVER reparented in the DOM. Moving an iframe resets playback; keeping
+     one fixed container and repositioning it via CSS guarantees uninterrupted
+     playback across every internal navigation (Dashboard, History, Settings,
+     Tasks, Garden, Entertainment, Statistics, Heatmap, and Study Sources tabs).
+   * Player lifecycle and productive timer lifecycle are strictly independent:
+       - Leaving Study Sources → Workspace flushes & pauses productive tracking
+         automatically, while YouTube playback CONTINUES uninterrupted.
+       - Returning to Study Sources → Workspace re-docks the live iframe at
+         its exact playback position, and does NOT auto-restart tracking.
+       - Manual resume enables tracking again; counting starts only when an
+         approved video is actively playing (ytState === 1).
+       - `player.destroy()` is NEVER called on internal navigation — only on
+         explicit user close or account sign-out.
+   --------------------------------------------------------------------------- */
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { useApp } from "./AppContext";
+import { useNav } from "./nav";
+import { I } from "../components/ui";
+import { fmtDur } from "../lib/core";
+import {
+  resolvePlaybackState,
+  type ActivityState,
+  type PlaybackDecision,
+} from "../lib/studyActivity";
+import { loadYouTubeIframeAPI, type YTPlayer } from "../lib/youtubeApi";
+
+export type TrackingPauseReason = "navigation" | "tab-hidden" | null;
+
+interface SlotRect {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+}
+
+interface ActiveSegment {
+  classification: "PRODUCTIVE" | "DISTRACTED" | "IDLE";
+  verified: boolean;
+  startedAt: number;
+  lastTickAt: number;
+  accumulatedMs: number;
+  idleMs: number;
+  videoId: string;
+  videoTitle: string;
+}
+
+export interface StudyPlayerCtx {
+  /* Player state (independent from timer) */
+  loadedVideoId: string | null;
+  loadedTitle: string;
+  ytState: number;
+  ytReady: boolean;
+  ytError: string | null;
+  isPlaying: boolean;
+  isApproved: boolean;
+  /* Player controls */
+  loadVideo: (videoId: string, title?: string) => void;
+  playVideo: () => void;
+  pauseVideo: () => void;
+  togglePlayPause: () => void;
+  closePlayer: () => void;
+  /* Tracking state (independent from playback) */
+  decision: PlaybackDecision;
+  awaitingResumeConfirm: boolean;
+  pauseReason: TrackingPauseReason;
+  liveSegmentMs: number;
+  sessionProductiveMs: number;
+  sessionIdleMs: number;
+  sessionDistractedMs: number;
+  /* Tracking controls */
+  flushSegment: () => Promise<void>;
+  resumeTracking: () => void;
+  dismissResumeBanner: () => void;
+  /* Slot & mini-player coordination */
+  registerWorkspaceSlot: (el: HTMLElement | null) => void;
+  workspaceFocusTick: number;
+  openFullWorkspace: () => void;
+  miniCollapsed: boolean;
+  setMiniCollapsed: (collapsed: boolean) => void;
+}
+
+const StudyPlayerContext = createContext<StudyPlayerCtx | null>(null);
+
+export function useStudyPlayer(): StudyPlayerCtx {
+  const ctx = useContext(StudyPlayerContext);
+  if (!ctx) throw new Error("useStudyPlayer must be used inside <StudyPlayerProvider>");
+  return ctx;
+}
+
+/**
+ * Pure helper: decide whether internal navigation away from Workspace should
+ * automatically pause productive tracking (never pausing video playback).
+ */
+export function shouldPauseTrackingOnNav(args: {
+  hasLoadedVideo: boolean;
+  hasActiveSegment: boolean;
+  isVideoPlaying: boolean;
+  wasTrackingArmed: boolean;
+}): boolean {
+  if (!args.hasLoadedVideo) return false;
+  return args.hasActiveSegment || args.isVideoPlaying || args.wasTrackingArmed;
+}
+
+export function StudyPlayerProvider({ children }: { children: ReactNode }) {
+  const { studySources, approvedVideos, activityRules, recordActivity } = useApp();
+  const { view, go } = useNav();
+
+  const ytSource = useMemo(() => studySources.find((s) => s.kind === "youtube") ?? null, [studySources]);
+  const approvedIds = useMemo(
+    () => new Set(approvedVideos.filter((v) => v.approved).map((v) => v.videoId)),
+    [approvedVideos],
+  );
+  const videoTitleById = useMemo(
+    () => new Map(approvedVideos.map((v) => [v.videoId, v.title])),
+    [approvedVideos],
+  );
+
+  /* Player state */
+  const [loadedVideoId, setLoadedVideoId] = useState<string | null>(null);
+  const [loadedTitle, setLoadedTitle] = useState("");
+  const [ytState, setYtState] = useState<number>(-1);
+  const [ytReady, setYtReady] = useState(false);
+  const [ytError, setYtError] = useState<string | null>(null);
+
+  /* Tracking state */
+  const [tabHidden, setTabHidden] = useState(() => (typeof document !== "undefined" ? document.hidden : false));
+  const [hiddenAt, setHiddenAt] = useState<number | null>(null);
+  const [lastInteractionAt, setLastInteractionAt] = useState(() => Date.now());
+  const [awaitingResumeConfirm, setAwaitingResumeConfirm] = useState(false);
+  const [pauseReason, setPauseReason] = useState<TrackingPauseReason>(null);
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  const [liveSegmentMs, setLiveSegmentMs] = useState(0);
+  const [sessionProductiveMs, setSessionProductiveMs] = useState(0);
+  const [sessionIdleMs, setSessionIdleMs] = useState(0);
+  const [sessionDistractedMs, setSessionDistractedMs] = useState(0);
+
+  /* Docking / mini-player state */
+  const [slotEl, setSlotEl] = useState<HTMLElement | null>(null);
+  const [slotRect, setSlotRect] = useState<SlotRect | null>(null);
+  const [miniCollapsed, setMiniCollapsed] = useState(false);
+  const [workspaceFocusTick, setWorkspaceFocusTick] = useState(0);
+
+  const playerMountRef = useRef<HTMLDivElement | null>(null);
+  const playerRef = useRef<YTPlayer | null>(null);
+  const segRef = useRef<ActiveSegment | null>(null);
+  const trackingArmedRef = useRef(false);
+  const prevDockedRef = useRef(false);
+
+  const isDocked = view === "sources" && slotEl !== null;
+  const isApproved = Boolean(loadedVideoId && approvedIds.has(loadedVideoId));
+  const youtubeEnabled = ytSource ? ytSource.enabled : true;
+  const isPlaying = ytState === 1;
+  const hiddenForMs = tabHidden && hiddenAt != null ? Math.max(0, clockNow - hiddenAt) : 0;
+  const idleForMs = Math.max(0, clockNow - lastInteractionAt);
+
+  /* Keep latest refs for callbacks */
+  const loadedVideoIdRef = useRef<string | null>(loadedVideoId);
+  loadedVideoIdRef.current = loadedVideoId;
+  const ytSourceRef = useRef(ytSource);
+  ytSourceRef.current = ytSource;
+  const ytStateRef = useRef(ytState);
+  ytStateRef.current = ytState;
+
+  /* Flush active segment exactly once (grab-and-clear prevents duplicates). */
+  const flushSegment = useCallback(async () => {
+    const seg = segRef.current;
+    segRef.current = null;
+    if (!seg) return;
+    const now = Date.now();
+    const durationMs = Math.round(seg.accumulatedMs);
+    const idleMs = Math.round(seg.idleMs);
+    setLiveSegmentMs(0);
+    if (durationMs < 1000 && idleMs < 1000) return;
+    const src = ytSourceRef.current;
+    await recordActivity({
+      sourceId: src?.id,
+      sourceName: src?.name ?? "YouTube",
+      sourceKind: "youtube",
+      videoId: seg.videoId,
+      videoTitle: seg.videoTitle || seg.videoId,
+      classification: seg.classification,
+      verified: seg.verified && seg.classification === "PRODUCTIVE",
+      startedAt: seg.startedAt,
+      endedAt: Math.max(seg.startedAt + durationMs, now),
+      durationMs,
+      idleMs,
+    });
+  }, [recordActivity]);
+
+  const flushRef = useRef(flushSegment);
+  flushRef.current = flushSegment;
+
+  /* Unified playback/tracking decision. Note: when NOT docked (navigated away),
+     tracking pauses automatically while video playback continues undisturbed. */
+  const decision = useMemo<PlaybackDecision>(() => {
+    if (!isDocked && loadedVideoId) {
+      if (ytState === 1) {
+        return {
+          state: "PAUSED",
+          countsAsProductive: false,
+          reason: "Video keeps playing in mini-player — productive tracking is paused while you browse other tabs.",
+        };
+      }
+      return {
+        state: "PAUSED",
+        countsAsProductive: false,
+        reason: "Productive tracking paused while outside Study Workspace.",
+      };
+    }
+    return resolvePlaybackState({
+      ytState,
+      videoId: loadedVideoId,
+      isApprovedVideo: isApproved,
+      youtubeEnabled,
+      tabHidden,
+      hiddenForMs,
+      idleForMs,
+      awaitingResumeConfirm,
+      rules: activityRules,
+    });
+  }, [
+    isDocked,
+    loadedVideoId,
+    ytState,
+    isApproved,
+    youtubeEnabled,
+    tabHidden,
+    hiddenForMs,
+    idleForMs,
+    awaitingResumeConfirm,
+    activityRules,
+  ]);
+
+  /* Track when productive/active tracking was armed for the current video. */
+  useEffect(() => {
+    if (decision.state === "PRODUCTIVE") {
+      trackingArmedRef.current = true;
+    }
+  }, [decision.state]);
+
+  /* Independent internal navigation rule:
+     Leaving Study Sources → Workspace flushes & pauses productive tracking ONLY.
+     It NEVER pauses or destroys the YouTube player.
+     Returning does NOT auto-restart productive tracking. */
+  useEffect(() => {
+    const wasDocked = prevDockedRef.current;
+    prevDockedRef.current = isDocked;
+
+    if (wasDocked && !isDocked && loadedVideoIdRef.current) {
+      const pause = shouldPauseTrackingOnNav({
+        hasLoadedVideo: Boolean(loadedVideoIdRef.current),
+        hasActiveSegment: segRef.current !== null,
+        isVideoPlaying: ytStateRef.current === 1,
+        wasTrackingArmed: trackingArmedRef.current,
+      });
+      if (pause) {
+        void flushRef.current();
+        setAwaitingResumeConfirm(true);
+        setPauseReason("navigation");
+      }
+    }
+  }, [isDocked]);
+
+  /* Transition active segment whenever decision state or video changes. */
+  useEffect(() => {
+    const now = Date.now();
+    const cur = segRef.current;
+    const targetClass: "PRODUCTIVE" | "DISTRACTED" | "IDLE" | null =
+      decision.state === "PRODUCTIVE"
+        ? "PRODUCTIVE"
+        : decision.state === "DISTRACTED"
+          ? "DISTRACTED"
+          : decision.state === "IDLE"
+            ? "IDLE"
+            : null;
+
+    if (!targetClass || !loadedVideoId) {
+      if (cur) void flushRef.current();
+      return;
+    }
+
+    const displayTitle = loadedTitle || videoTitleById.get(loadedVideoId) || loadedVideoId;
+    if (cur && (cur.classification !== targetClass || cur.videoId !== loadedVideoId)) {
+      void flushRef.current().then(() => {
+        if (!loadedVideoIdRef.current) return;
+        segRef.current = {
+          classification: targetClass,
+          verified: targetClass === "PRODUCTIVE",
+          startedAt: now,
+          lastTickAt: now,
+          accumulatedMs: 0,
+          idleMs: 0,
+          videoId: loadedVideoId,
+          videoTitle: displayTitle,
+        };
+      });
+      return;
+    }
+    if (!cur) {
+      segRef.current = {
+        classification: targetClass,
+        verified: targetClass === "PRODUCTIVE",
+        startedAt: now,
+        lastTickAt: now,
+        accumulatedMs: 0,
+        idleMs: 0,
+        videoId: loadedVideoId,
+        videoTitle: displayTitle,
+      };
+    }
+  }, [decision.state, loadedVideoId, loadedTitle, videoTitleById]);
+
+  /* 1-second wall-clock ticker for exact active segment deltas. */
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setClockNow(now);
+      const seg = segRef.current;
+      if (!seg) return;
+      const delta = Math.max(0, Math.min(now - seg.lastTickAt, 5_000));
+      seg.lastTickAt = now;
+      if (delta <= 0) return;
+      if (seg.classification === "IDLE") {
+        seg.idleMs += delta;
+        setSessionIdleMs((v) => v + delta);
+      } else {
+        seg.accumulatedMs += delta;
+        if (seg.classification === "PRODUCTIVE") {
+          setLiveSegmentMs(seg.accumulatedMs);
+          setSessionProductiveMs((v) => v + delta);
+        } else if (seg.classification === "DISTRACTED") {
+          setSessionDistractedMs((v) => v + delta);
+        }
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  /* User interaction listeners for idle timeout (no keystroke content recorded). */
+  useEffect(() => {
+    const markActive = () => setLastInteractionAt(Date.now());
+    const opts: AddEventListenerOptions = { passive: true };
+    window.addEventListener("pointerdown", markActive, opts);
+    window.addEventListener("pointermove", markActive, opts);
+    window.addEventListener("keydown", markActive, opts);
+    window.addEventListener("scroll", markActive, opts);
+    window.addEventListener("touchstart", markActive, opts);
+    return () => {
+      window.removeEventListener("pointerdown", markActive);
+      window.removeEventListener("pointermove", markActive);
+      window.removeEventListener("keydown", markActive);
+      window.removeEventListener("scroll", markActive);
+      window.removeEventListener("touchstart", markActive);
+    };
+  }, []);
+
+  /* Browser tab visibility tracking (pauses timer after grace period; asks to resume). */
+  useEffect(() => {
+    const onVis = () => {
+      const hidden = document.hidden;
+      setTabHidden(hidden);
+      if (hidden) {
+        setHiddenAt(Date.now());
+      } else {
+        const awayMs = hiddenAt ? Date.now() - hiddenAt : 0;
+        setHiddenAt(null);
+        setLastInteractionAt(Date.now());
+        if (
+          activityRules.autoPause &&
+          activityRules.confirmResume &&
+          awayMs >= activityRules.gracePeriodSec * 1000 &&
+          (ytStateRef.current === 1 || segRef.current !== null)
+        ) {
+          setAwaitingResumeConfirm(true);
+          setPauseReason("tab-hidden");
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [activityRules.autoPause, activityRules.confirmResume, activityRules.gracePeriodSec, hiddenAt]);
+
+  /* Flush any active segment cleanly before browser tab closes or refreshes. */
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      void flushRef.current();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  /* Mount ONE persistent YouTube IFrame Player on first video load.
+     NEVER destroyed on internal navigation! */
+  useEffect(() => {
+    if (!loadedVideoId || !playerMountRef.current) return;
+    let cancelled = false;
+    setYtError(null);
+
+    if (playerRef.current) {
+      try {
+        const currentVid = playerRef.current.getVideoData?.()?.video_id;
+        if (currentVid !== loadedVideoId) {
+          playerRef.current.loadVideoById(loadedVideoId);
+        }
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+
+    loadYouTubeIframeAPI()
+      .then((YT) => {
+        if (cancelled || !playerMountRef.current) return;
+        playerRef.current = new YT.Player(playerMountRef.current, {
+          videoId: loadedVideoId,
+          width: "100%",
+          height: "100%",
+          playerVars: {
+            rel: 0,
+            modestbranding: 1,
+            playsinline: 1,
+            enablejsapi: 1,
+            origin: window.location.origin,
+          },
+          events: {
+            onReady: (ev) => {
+              if (cancelled) return;
+              try {
+                const iframe = ev.target.getIframe?.();
+                if (iframe) {
+                  iframe.setAttribute(
+                    "allow",
+                    "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share",
+                  );
+                  iframe.setAttribute("allowfullscreen", "true");
+                  iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+                }
+              } catch {
+                /* ignore */
+              }
+              setYtReady(true);
+            },
+            onStateChange: (ev) => {
+              if (cancelled) return;
+              setYtState(ev.data);
+              try {
+                const data = ev.target.getVideoData?.();
+                if (data?.video_id && data.video_id !== loadedVideoIdRef.current) {
+                  void flushRef.current();
+                  setLoadedVideoId(data.video_id);
+                }
+                if (data?.title) setLoadedTitle(data.title);
+              } catch {
+                /* ignore */
+              }
+            },
+            onError: () => {
+              if (!cancelled) setYtError("This YouTube video cannot be embedded or failed to load.");
+            },
+          },
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) setYtError(err instanceof Error ? err.message : "Couldn't load YouTube Player API.");
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadedVideoId]);
+
+  /* Destroy the player ONLY if the entire provider unmounts (e.g. account switch / sign-out). */
+  useEffect(() => {
+    return () => {
+      void flushRef.current();
+      try {
+        playerRef.current?.destroy();
+      } catch {
+        /* ignore */
+      }
+      playerRef.current = null;
+    };
+  }, []);
+
+  /* Track the Workspace slot bounding rect cleanly for pixel-perfect docking. */
+  useLayoutEffect(() => {
+    if (!isDocked || !slotEl) {
+      setSlotRect(null);
+      return;
+    }
+
+    const measure = () => {
+      const r = slotEl.getBoundingClientRect();
+      if (r.width < 10 || r.height < 10) return;
+      setSlotRect((prev) => {
+        if (
+          prev &&
+          Math.abs(prev.top - r.top) < 0.5 &&
+          Math.abs(prev.left - r.left) < 0.5 &&
+          Math.abs(prev.width - r.width) < 0.5 &&
+          Math.abs(prev.height - r.height) < 0.5
+        ) {
+          return prev;
+        }
+        return { top: r.top, left: r.left, width: r.width, height: r.height };
+      });
+    };
+
+    measure();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    ro?.observe(slotEl);
+    /* Observe the surrounding layout container so collapsing banners above the
+       slot (e.g. "Resume tracking" or approval alerts) immediately re-sync y/top. */
+    const mainEl = slotEl.closest("main") ?? document.body;
+    if (mainEl && mainEl !== slotEl) ro?.observe(mainEl);
+    window.addEventListener("scroll", measure, true);
+    window.addEventListener("resize", measure);
+
+    /* Track any short view-entry CSS animation so the docked iframe lands flush. */
+    let rafId = 0;
+    const endAt = performance.now() + 450;
+    const tick = () => {
+      measure();
+      if (performance.now() < endAt) rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("scroll", measure, true);
+      window.removeEventListener("resize", measure);
+      cancelAnimationFrame(rafId);
+    };
+  }, [isDocked, slotEl, awaitingResumeConfirm, pauseReason, isApproved]);
+
+  /* Player controls */
+  const loadVideo = useCallback(
+    (videoId: string, title = "") => {
+      if (loadedVideoIdRef.current && loadedVideoIdRef.current !== videoId) {
+        void flushRef.current();
+      }
+      trackingArmedRef.current = false;
+      setAwaitingResumeConfirm(false);
+      setPauseReason(null);
+      setYtError(null);
+      setMiniCollapsed(false);
+      setLoadedVideoId(videoId);
+      setLoadedTitle(title || videoTitleById.get(videoId) || "");
+      setYtState(-1);
+      setLastInteractionAt(Date.now());
+    },
+    [videoTitleById],
+  );
+
+  const playVideo = useCallback(() => {
+    try {
+      playerRef.current?.playVideo();
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const pauseVideo = useCallback(() => {
+    try {
+      playerRef.current?.pauseVideo();
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const togglePlayPause = useCallback(() => {
+    if (ytStateRef.current === 1) pauseVideo();
+    else playVideo();
+  }, [pauseVideo, playVideo]);
+
+  const closePlayer = useCallback(() => {
+    void flushRef.current();
+    trackingArmedRef.current = false;
+    try {
+      playerRef.current?.destroy();
+    } catch {
+      /* ignore */
+    }
+    playerRef.current = null;
+    setLoadedVideoId(null);
+    setLoadedTitle("");
+    setYtState(-1);
+    setYtReady(false);
+    setYtError(null);
+    setAwaitingResumeConfirm(false);
+    setPauseReason(null);
+    setMiniCollapsed(false);
+  }, []);
+
+  /* Manual tracking resume: NEVER force-plays a paused video.
+     Counting starts only when the approved video is actually playing. */
+  const resumeTracking = useCallback(() => {
+    setAwaitingResumeConfirm(false);
+    setPauseReason(null);
+    setLastInteractionAt(Date.now());
+  }, []);
+
+  const dismissResumeBanner = useCallback(() => {
+    setPauseReason(null);
+  }, []);
+
+  const registerWorkspaceSlot = useCallback((el: HTMLElement | null) => {
+    setSlotEl(el);
+  }, []);
+
+  const openFullWorkspace = useCallback(() => {
+    setMiniCollapsed(false);
+    setWorkspaceFocusTick((n) => n + 1);
+    go("sources");
+  }, [go]);
+
+  const value = useMemo<StudyPlayerCtx>(
+    () => ({
+      loadedVideoId,
+      loadedTitle,
+      ytState,
+      ytReady,
+      ytError,
+      isPlaying,
+      isApproved,
+      loadVideo,
+      playVideo,
+      pauseVideo,
+      togglePlayPause,
+      closePlayer,
+      decision,
+      awaitingResumeConfirm,
+      pauseReason,
+      liveSegmentMs,
+      sessionProductiveMs,
+      sessionIdleMs,
+      sessionDistractedMs,
+      flushSegment,
+      resumeTracking,
+      dismissResumeBanner,
+      registerWorkspaceSlot,
+      workspaceFocusTick,
+      openFullWorkspace,
+      miniCollapsed,
+      setMiniCollapsed,
+    }),
+    [
+      loadedVideoId,
+      loadedTitle,
+      ytState,
+      ytReady,
+      ytError,
+      isPlaying,
+      isApproved,
+      loadVideo,
+      playVideo,
+      pauseVideo,
+      togglePlayPause,
+      closePlayer,
+      decision,
+      awaitingResumeConfirm,
+      pauseReason,
+      liveSegmentMs,
+      sessionProductiveMs,
+      sessionIdleMs,
+      sessionDistractedMs,
+      flushSegment,
+      resumeTracking,
+      dismissResumeBanner,
+      registerWorkspaceSlot,
+      workspaceFocusTick,
+      openFullWorkspace,
+      miniCollapsed,
+    ],
+  );
+
+  const showMini = Boolean(loadedVideoId && !isDocked);
+  const showDocked = Boolean(loadedVideoId && isDocked && slotRect);
+  const displayTitle = loadedTitle || (loadedVideoId ? videoTitleById.get(loadedVideoId) || loadedVideoId : "");
+
+  return (
+    <StudyPlayerContext.Provider value={value}>
+      {children}
+
+      {/* Single persistent YouTube player host — NEVER reparented or unmounted across routes. */}
+      <div
+        aria-label={showMini ? "Persistent YouTube mini-player" : "YouTube study player"}
+        className={
+          showDocked
+            ? "fixed z-20 rounded-xl overflow-hidden bg-screen border border-line"
+            : showMini
+              ? miniCollapsed
+                ? "fixed right-3 sm:right-5 bottom-[calc(76px+env(safe-area-inset-bottom))] md:bottom-5 z-30 w-[260px] rounded-xl border border-line bg-surface shadow-xl overflow-hidden"
+                : "fixed right-3 sm:right-5 bottom-[calc(76px+env(safe-area-inset-bottom))] md:bottom-5 z-30 w-[272px] sm:w-[308px] rounded-xl border border-line bg-surface shadow-xl overflow-hidden"
+              : "fixed -left-[9999px] top-0 w-px h-px overflow-hidden pointer-events-none opacity-0"
+        }
+        style={
+          showDocked && slotRect
+            ? {
+                top: `${slotRect.top}px`,
+                left: `${slotRect.left}px`,
+                width: `${slotRect.width}px`,
+                height: `${slotRect.height}px`,
+              }
+            : undefined
+        }
+      >
+        {/* Keep iframe container mounted & non-zero size when collapsed so playback continues smoothly. */}
+        <div
+          className={
+            showDocked
+              ? "w-full h-full bg-screen relative"
+              : showMini && !miniCollapsed
+                ? "w-full aspect-video bg-screen relative"
+                : "w-px h-px overflow-hidden opacity-0 pointer-events-none absolute"
+          }
+        >
+          <div ref={playerMountRef} className="w-full h-full" />
+          {ytError && (showDocked || (showMini && !miniCollapsed)) && (
+            <div className="absolute inset-0 grid place-items-center p-4 bg-screen/95 text-center">
+              <div className="max-w-xs space-y-1.5">
+                <I n="alert" className="h-5 w-5 text-danger mx-auto" />
+                <p className="text-[12px] text-white font-semibold">{ytError}</p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Mini-player controls bar (only visible when navigated away from Workspace). */}
+        {showMini && (
+          <div className="px-3 py-2 flex items-center gap-2 border-t border-line/60 bg-surface">
+            <div className="min-w-0 flex-1">
+              <p className="text-[12px] font-bold truncate leading-tight">{displayTitle}</p>
+              <p className="text-[10px] text-mut mt-0.5 truncate flex items-center gap-1.5">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                    isPlaying ? "bg-pine animate-pulse" : "bg-mut"
+                  }`}
+                />
+                {isPlaying ? "Playing" : ytState === 3 ? "Buffering" : "Paused"} · Tracking paused
+                {sessionProductiveMs >= 1000 && (
+                  <span className="font-mono">({fmtDur(sessionProductiveMs)})</span>
+                )}
+              </p>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                className="icon-btn h-7 w-7 text-pine hover:bg-pine/10"
+                onClick={togglePlayPause}
+                aria-label={isPlaying ? "Pause video" : "Play video"}
+                title={isPlaying ? "Pause" : "Play"}
+              >
+                <I n={isPlaying ? "pause" : "play"} className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                className="icon-btn h-7 w-7"
+                onClick={() => setMiniCollapsed(!miniCollapsed)}
+                aria-label={miniCollapsed ? "Show mini-player video" : "Minimize mini-player"}
+                title={miniCollapsed ? "Show video" : "Minimize"}
+              >
+                <I
+                  n="chevronDown"
+                  className={`h-3.5 w-3.5 transition-transform ${miniCollapsed ? "rotate-180" : ""}`}
+                />
+              </button>
+              <button
+                type="button"
+                className="icon-btn h-7 w-7 text-ink hover:bg-raise"
+                onClick={openFullWorkspace}
+                aria-label="Return to Study Sources"
+                title="Open Study Sources"
+              >
+                <I n="arrowRight" className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                className="icon-btn h-7 w-7 hover:text-danger"
+                onClick={closePlayer}
+                aria-label="Close YouTube player"
+                title="Close player"
+              >
+                <I n="x" className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </StudyPlayerContext.Provider>
+  );
+}
+
+export function getActivityBadgeClass(state: ActivityState): string {
+  switch (state) {
+    case "PRODUCTIVE":
+      return "text-pine bg-pine/12 border-pine/35";
+    case "IDLE":
+      return "text-study bg-study/12 border-study/35";
+    case "DISTRACTED":
+      return "text-danger bg-danger/12 border-danger/35";
+    case "UNVERIFIED":
+      return "text-other bg-other/12 border-other/35";
+    default:
+      return "text-mut bg-raise border-line";
+  }
+}

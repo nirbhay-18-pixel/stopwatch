@@ -24,6 +24,10 @@ import { defaultGarden } from "../garden";
 import { emptyTombstones, mergeSnapshots, type SyncSnapshot } from "../sync";
 import migration005 from "../../../supabase/migrations/005_study_activity.sql?raw";
 import vercelConfig from "../../../vercel.json?raw";
+import appSource from "../../App.tsx?raw";
+import studySourcesViewSource from "../../views/StudySourcesView.tsx?raw";
+import studyPlayerContextSource from "../../state/StudyPlayerContext.tsx?raw";
+import { shouldPauseTrackingOnNav } from "../../state/StudyPlayerContext";
 
 const T0 = new Date(2026, 11, 31, 10, 0, 0).getTime();
 
@@ -382,5 +386,72 @@ describe("activity grouping & original History session sync", () => {
     expect(recreated).toHaveLength(1);
     expect(recreated[0].duration).toBe(20_000);
     expect(recreated[0].segments).toHaveLength(1);
+  });
+});
+
+describe("persistent YouTube player lifecycle across internal navigation", () => {
+  it("pauses productive tracking on navigation when a video is playing or armed, never when idle/empty", () => {
+    expect(
+      shouldPauseTrackingOnNav({
+        hasLoadedVideo: false,
+        hasActiveSegment: false,
+        isVideoPlaying: false,
+        wasTrackingArmed: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPauseTrackingOnNav({
+        hasLoadedVideo: true,
+        hasActiveSegment: false,
+        isVideoPlaying: false,
+        wasTrackingArmed: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPauseTrackingOnNav({
+        hasLoadedVideo: true,
+        hasActiveSegment: true,
+        isVideoPlaying: true,
+        wasTrackingArmed: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPauseTrackingOnNav({
+        hasLoadedVideo: true,
+        hasActiveSegment: false,
+        isVideoPlaying: true,
+        wasTrackingArmed: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPauseTrackingOnNav({
+        hasLoadedVideo: true,
+        hasActiveSegment: false,
+        isVideoPlaying: false,
+        wasTrackingArmed: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("mounts the player above routed views and never destroys it in StudySourcesView", () => {
+    expect(appSource).toMatch(/<StudyPlayerProvider>[\s\S]*view === "sources"[\s\S]*<\/StudyPlayerProvider>/);
+    expect(studySourcesViewSource).not.toMatch(/\.destroy\(/);
+    expect(studySourcesViewSource).not.toMatch(/new YT\.Player/);
+    expect(studyPlayerContextSource).toMatch(/if \(wasDocked && !isDocked && loadedVideoIdRef\.current\)/);
+    // Navigation handler must flush & set awaitingResumeConfirm without calling pauseVideo().
+    const navEffect = studyPlayerContextSource.match(
+      /if \(wasDocked && !isDocked && loadedVideoIdRef\.current\) \{[\s\S]*?\n    \}/,
+    )?.[0];
+    expect(navEffect).toBeDefined();
+    expect(navEffect).toMatch(/flushRef\.current\(\)/);
+    expect(navEffect).toMatch(/setAwaitingResumeConfirm\(true\)/);
+    expect(navEffect).not.toMatch(/pauseVideo/);
+    expect(navEffect).not.toMatch(/destroy/);
+    // Manual resumeTracking must never force-play a paused video.
+    const resumeBlock = studyPlayerContextSource.match(
+      /const resumeTracking = useCallback\([\s\S]*?\n  \}, \[\]\);/,
+    )?.[0];
+    expect(resumeBlock).toBeDefined();
+    expect(resumeBlock).not.toMatch(/playVideo/);
   });
 });

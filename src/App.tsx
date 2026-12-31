@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from "./state/AuthContext";
 import { setDbScope } from "./lib/db";
 import { NavContext, type View } from "./state/nav";
 import { AccountModalContext, useAccountModal } from "./state/account";
+import { StudyPlayerProvider, useStudyPlayer } from "./state/StudyPlayerContext";
 import { I, Toasts, type IconName } from "./components/ui";
 import { AuthPanel } from "./components/AuthScreen";
 import { AccountModal } from "./components/CloudAccount";
@@ -213,6 +214,7 @@ function AccountChip() {
 function Sidebar({ view, go }: { view: View; go: (v: View) => void }) {
   const { activeTimer } = useApp();
   const { hasRunningTimer: hasEntTimer } = useEntertainment();
+  const { isPlaying: hasStudyVideo } = useStudyPlayer();
   const hasActiveTimer = activeTimer !== null;
 
   return (
@@ -253,6 +255,12 @@ function Sidebar({ view, go }: { view: View; go: (v: View) => void }) {
                   <span className="relative inline-flex h-2 w-2 rounded-full bg-study" />
                 </span>
               )}
+              {n.v === "sources" && hasStudyVideo && (
+                <span className="relative flex h-2 w-2 ml-auto" title="Lecture playing">
+                  <span className="pulse-dot absolute inline-flex h-full w-full rounded-full bg-pine" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-pine" />
+                </span>
+              )}
             </button>
           );
         })}
@@ -275,6 +283,7 @@ function Sidebar({ view, go }: { view: View; go: (v: View) => void }) {
 function MobileNav({ view, go }: { view: View; go: (v: View) => void }) {
   const { activeTimer } = useApp();
   const { hasRunningTimer: hasEntTimer } = useEntertainment();
+  const { isPlaying: hasStudyVideo } = useStudyPlayer();
   const hasActiveTimer = activeTimer !== null;
 
   return (
@@ -311,6 +320,12 @@ function MobileNav({ view, go }: { view: View; go: (v: View) => void }) {
                 <span className="absolute top-1 right-1.5 flex h-2 w-2">
                   <span className="pulse-dot absolute inline-flex h-full w-full rounded-full bg-study" />
                   <span className="relative inline-flex h-2 w-2 rounded-full bg-study" />
+                </span>
+              )}
+              {n.v === "sources" && hasStudyVideo && (
+                <span className="absolute top-1 right-1.5 flex h-2 w-2" title="Lecture playing">
+                  <span className="pulse-dot absolute inline-flex h-full w-full rounded-full bg-pine" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-pine" />
                 </span>
               )}
             </button>
@@ -383,6 +398,7 @@ function Shell() {
   return (
     <AccountModalContext.Provider value={accountModalVal}>
     <NavContext.Provider value={navVal}>
+    <StudyPlayerProvider>
       <Sidebar view={view} go={go} />
 
       <header className="md:hidden sticky top-0 z-40 bg-bg/92 backdrop-blur-sm border-b border-line">
@@ -430,6 +446,7 @@ function Shell() {
       <MobileNav view={view} go={go} />
       <AccountModal open={accountOpen} onClose={() => setAccountOpen(false)} />
       <Toasts />
+    </StudyPlayerProvider>
     </NavContext.Provider>
     </AccountModalContext.Provider>
   );
