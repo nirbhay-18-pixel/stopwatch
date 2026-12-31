@@ -13,6 +13,13 @@ export interface YTPlayer {
   ) => void;
   cueVideoById: (videoId: string) => void;
   seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
+  mute?: () => void;
+  unMute?: () => void;
+  isMuted?: () => boolean;
+  getVolume?: () => number;
+  setVolume?: (volume: number) => void;
+  getPlaybackRate?: () => number;
+  setPlaybackRate?: (rate: number) => void;
   getPlayerState: () => number;
   getCurrentTime: () => number;
   getDuration: () => number;

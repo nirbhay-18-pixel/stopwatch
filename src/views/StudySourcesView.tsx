@@ -247,11 +247,22 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
   const {
     loadedVideoId,
     loadedTitle,
+    ytState,
     ytReady,
     isPlaying,
     isApproved,
+    currentTimeSec,
+    durationSec,
+    isMuted,
+    playbackRate,
     loadVideo,
     restartVideoFromStart,
+    togglePlayPause,
+    seekTo,
+    skipBy,
+    toggleMute,
+    cyclePlaybackRate,
+    toggleFullscreen,
     closePlayer,
     savedPositions,
     decision,
@@ -434,6 +445,113 @@ function WorkspaceTab({ onGoSources }: { onGoSources: () => void }) {
                 </div>
               )}
             </div>
+
+            {/* Custom playback controls outside the iframe — keep the paused frame unobstructed. */}
+            {loadedVideoId && (
+              <div
+                className="rounded-xl border border-line bg-raise/60 px-3 py-2.5 space-y-2"
+                aria-label="Custom video playback controls"
+              >
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono text-[11px] font-bold tabular text-ink/85 w-[44px] shrink-0">
+                    {fmtVideoTime(currentTimeSec)}
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(1, Math.floor(durationSec))}
+                    step={1}
+                    value={Math.min(
+                      Math.floor(currentTimeSec),
+                      Math.max(1, Math.floor(durationSec)),
+                    )}
+                    onChange={(e) => seekTo(Number(e.target.value))}
+                    disabled={!ytReady || durationSec <= 0}
+                    aria-label="Seek video timeline"
+                    className="flex-1 min-w-0 accent-[rgb(var(--pine))] cursor-pointer disabled:opacity-40"
+                  />
+                  <span className="font-mono text-[11px] tabular text-mut w-[44px] text-right shrink-0">
+                    {durationSec > 0 ? fmtVideoTime(durationSec) : "--:--"}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Btn
+                      size="sm"
+                      variant={isPlaying ? "soft" : "primary"}
+                      icon={isPlaying ? "pause" : "play"}
+                      disabled={!ytReady}
+                      onClick={togglePlayPause}
+                    >
+                      {isPlaying ? "Pause" : ytState === 0 ? "Replay" : "Play"}
+                    </Btn>
+                    <button
+                      type="button"
+                      className="h-8 px-2 rounded-lg border border-line bg-surface font-mono text-[11px] font-bold text-ink hover:border-mut/50 disabled:opacity-40"
+                      disabled={!ytReady}
+                      onClick={() => skipBy(-10)}
+                      aria-label="Rewind 10 seconds"
+                    >
+                      -10s
+                    </button>
+                    <button
+                      type="button"
+                      className="h-8 px-2 rounded-lg border border-line bg-surface font-mono text-[11px] font-bold text-ink hover:border-mut/50 disabled:opacity-40"
+                      disabled={!ytReady}
+                      onClick={() => skipBy(10)}
+                      aria-label="Forward 10 seconds"
+                    >
+                      +10s
+                    </button>
+                    <span className="ml-1 text-[11px] font-semibold text-mut hidden sm:inline">
+                      {ytState === 1
+                        ? "Playing"
+                        : ytState === 2
+                          ? "Paused"
+                          : ytState === 3
+                            ? "Buffering…"
+                            : ytState === 0
+                              ? "Ended"
+                              : ytReady
+                                ? "Ready"
+                                : "Loading…"}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      className="h-8 px-2.5 rounded-lg border border-line bg-surface font-mono text-[11px] font-bold text-ink hover:border-mut/50 disabled:opacity-40"
+                      disabled={!ytReady}
+                      onClick={cyclePlaybackRate}
+                      aria-label="Change playback speed"
+                      title="Cycle playback speed"
+                    >
+                      {playbackRate}x
+                    </button>
+                    <button
+                      type="button"
+                      className="h-8 px-2.5 rounded-lg border border-line bg-surface text-[11px] font-semibold text-ink hover:border-mut/50 disabled:opacity-40"
+                      disabled={!ytReady}
+                      onClick={toggleMute}
+                      aria-label={isMuted ? "Unmute video" : "Mute video"}
+                    >
+                      {isMuted ? "Unmute" : "Mute"}
+                    </button>
+                    <button
+                      type="button"
+                      className="h-8 px-2.5 rounded-lg border border-line bg-surface text-[11px] font-semibold text-ink hover:border-mut/50 disabled:opacity-40"
+                      disabled={!ytReady}
+                      onClick={toggleFullscreen}
+                      aria-label="Enter fullscreen"
+                    >
+                      Fullscreen
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {loadedVideoId && !isApproved && (
               <div className="rounded-xl border border-danger/35 bg-danger/8 p-3 flex flex-wrap items-center justify-between gap-2" role="alert">
