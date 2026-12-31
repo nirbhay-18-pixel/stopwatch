@@ -1391,7 +1391,7 @@ export function mergeGarden(current: GardenState, incoming: GardenState, now = D
     creditsApplied: Math.max(current.creditsApplied, incoming.creditsApplied),
     unlocked,
     growthEvents: [...eventsByKey.values()].sort((a, b) => a.creditIndex - b.creditIndex).slice(-800),
-    settings: current.settings,
+    settings: current.updatedAt >= incoming.updatedAt ? current.settings : incoming.settings,
     updatedAt: now,
   };
 }

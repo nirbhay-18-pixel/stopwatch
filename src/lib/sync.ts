@@ -19,11 +19,22 @@
    * Nothing is uploaded until the user explicitly signs in and the sync runs.
    --------------------------------------------------------------------------- */
 import { getSupabase } from "./supabase";
-import type { Category, Session } from "./core";
+import type { Category, Lap, Segment, Session, Settings } from "./core";
 import { mergeGarden, sanitizeGarden, type GardenState } from "./garden";
 import { normalizeGoalConfig, type GoalConfig } from "./goals";
 import { normalizePomodoroConfig, type PomodoroConfig, type PomodoroLog } from "./pomodoro";
 import { sanitizeTask, type Task } from "./tasks";
+
+export type SyncErrorCode =
+  | "offline"
+  | "auth_expired"
+  | "conflict"
+  | "too_large"
+  | "setup"
+  | "permission"
+  | "unknown";
+
+export const LEGACY_PAGE_SIZE = 1000;
 
 export interface SyncTombstones {
   sessions: Record<string, number>;
@@ -52,6 +63,9 @@ export interface SyncSnapshot {
   pomodoroConfigAt: number;
   pomodoroLogs: PomodoroLog[];
   streakRecord: StreakSnapshot | null;
+  /** Optional user preferences (theme, default mode/timer, sound). Backward compatible. */
+  settings?: Partial<Settings> | null;
+  settingsAt?: number;
   deleted: SyncTombstones;
 }
 
@@ -88,28 +102,64 @@ function cleanSession(raw: unknown): Session | null {
   if (r.mode !== "study" && r.mode !== "other") return null;
   if (r.timerType !== "stopwatch" && r.timerType !== "countdown") return null;
   const startedAt = num(r.startedAt, NaN);
-  const endedAt = num(r.endedAt, NaN);
-  if (!Number.isFinite(startedAt) || !Number.isFinite(endedAt)) return null;
+  const rawEndedAt = num(r.endedAt, NaN);
+  if (!Number.isFinite(startedAt) || startedAt <= 0 || !Number.isFinite(rawEndedAt)) return null;
+  const duration = Math.max(0, num(r.duration));
+  const endedAt = rawEndedAt >= startedAt ? rawEndedAt : startedAt + duration;
+  const createdRaw = num(r.createdAt, 0);
   const s: Session = {
     id: r.id,
     mode: r.mode,
-    category: typeof r.category === "string" ? r.category : "Other",
+    category: typeof r.category === "string" && r.category.trim() ? r.category : "Other",
     topic: typeof r.topic === "string" ? r.topic : "",
     task: typeof r.task === "string" ? r.task : "",
     timerType: r.timerType,
     startedAt,
     endedAt,
-    duration: Math.max(0, num(r.duration)),
+    duration,
     pausedMs: Math.max(0, num(r.pausedMs)),
-    createdAt: num(r.createdAt, startedAt),
+    createdAt: createdRaw > 0 ? createdRaw : startedAt,
   };
   if (Array.isArray(r.laps)) s.laps = r.laps as Session["laps"];
-  if (Array.isArray(r.segments)) s.segments = r.segments as Session["segments"];
+  if (Array.isArray(r.segments)) {
+    const cleanSegs: Segment[] = [];
+    for (const seg of r.segments) {
+      if (!seg || typeof seg !== "object") continue;
+      const o = seg as Record<string, unknown>;
+      const st = num(o.startedAt, NaN);
+      if (!Number.isFinite(st) || st <= 0) continue;
+      const dur = Math.max(0, num(o.duration));
+      const paused = Math.max(0, num(o.pausedMs));
+      const en = o.endedAt == null ? null : num(o.endedAt, NaN);
+      cleanSegs.push({
+        startedAt: st,
+        endedAt: en != null && Number.isFinite(en) && en >= st ? en : st + dur + paused,
+        duration: dur,
+        pausedMs: paused,
+      });
+    }
+    if (cleanSegs.length > 0) s.segments = cleanSegs;
+  }
   if (typeof r.taskId === "string" && r.taskId) s.taskId = r.taskId;
   if (r.pomodoro === true) s.pomodoro = true;
   if (r.pomodoroPhase === "focus") s.pomodoroPhase = "focus";
-  if (Number.isFinite(Number(r.updatedAt))) s.updatedAt = Number(r.updatedAt);
+  /* Guard against null / "" / 0 coercing to 0 and hiding records behind resetAt. */
+  const upd = num(r.updatedAt, 0);
+  if (upd > 0) s.updatedAt = upd;
   return s;
+}
+
+function cleanSettings(raw: unknown): Partial<Settings> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const out: Partial<Settings> = {};
+  if (r.theme === "light" || r.theme === "dark" || r.theme === "system") out.theme = r.theme;
+  if (r.defaultMode === "study" || r.defaultMode === "other") out.defaultMode = r.defaultMode;
+  if (r.defaultTimerType === "stopwatch" || r.defaultTimerType === "countdown") {
+    out.defaultTimerType = r.defaultTimerType;
+  }
+  if (typeof r.timerSound === "boolean") out.timerSound = r.timerSound;
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function cleanCategory(raw: unknown): Category | null {
@@ -183,6 +233,8 @@ export function sanitizeSnapshot(raw: unknown, now = Date.now()): SyncSnapshot {
     const longest = Math.max(0, Math.floor(num(o.longest)));
     if (longest > 0) streakRecord = { longest, achievedAt: num(o.achievedAt) };
   }
+  const settings = cleanSettings(r.settings);
+  const settingsAt = Math.max(0, num(r.settingsAt));
   return {
     version: 2,
     resetAt: Math.max(0, num(r.resetAt)),
@@ -196,12 +248,20 @@ export function sanitizeSnapshot(raw: unknown, now = Date.now()): SyncSnapshot {
     pomodoroConfigAt: Math.max(0, num(r.pomodoroConfigAt)),
     pomodoroLogs,
     streakRecord,
+    ...(settings ? { settings, settingsAt } : {}),
     deleted: normalizeTombstones(r.deleted),
   };
 }
 
-const sessionTs = (s: Session): number => s.updatedAt ?? s.createdAt ?? 0;
-const taskTs = (t: Task): number => t.updatedAt ?? t.createdAt ?? 0;
+const sessionTs = (s: Session): number => {
+  if (typeof s.updatedAt === "number" && s.updatedAt > 0) return s.updatedAt;
+  if (typeof s.createdAt === "number" && s.createdAt > 0) return s.createdAt;
+  return s.startedAt > 0 ? s.startedAt : 0;
+};
+const taskTs = (t: Task): number => {
+  if (typeof t.updatedAt === "number" && t.updatedAt > 0) return t.updatedAt;
+  return t.createdAt > 0 ? t.createdAt : 0;
+};
 const categoryTs = (c: Category): number => c.createdAt ?? 0;
 const categoryKey = (c: Category): string => `${c.mode}:${c.name.trim().toLowerCase()}`;
 
@@ -352,6 +412,22 @@ export function mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot, now = 
     }
   }
 
+  /* User preferences / settings — last writer wins (optional, backward compatible) */
+  const localSettingsAt = local.settingsAt ?? 0;
+  const remoteSettingsAt = remote.settingsAt ?? 0;
+  let settings: Partial<Settings> | null;
+  let settingsAt: number;
+  if (localSettingsAt > remoteSettingsAt) {
+    settings = local.settings ?? remote.settings ?? null;
+    settingsAt = localSettingsAt;
+  } else if (remoteSettingsAt > localSettingsAt) {
+    settings = remote.settings ?? local.settings ?? null;
+    settingsAt = remoteSettingsAt;
+  } else {
+    settings = local.settings ?? remote.settings ?? null;
+    settingsAt = Math.max(localSettingsAt, remoteSettingsAt);
+  }
+
   return {
     version: 2,
     resetAt,
@@ -365,7 +441,313 @@ export function mergeSnapshots(local: SyncSnapshot, remote: SyncSnapshot, now = 
     pomodoroConfigAt,
     pomodoroLogs: [...logs.values()].sort((a, b) => a.startedAt - b.startedAt),
     streakRecord,
+    ...(settings ? { settings, settingsAt } : {}),
     deleted,
+  };
+}
+
+/**
+ * Deterministic, order-independent digest of a snapshot's meaningful content.
+ * Excludes ephemeral timestamps like garden.updatedAt so identical data on two
+ * devices hashes identically and never triggers pointless sync loops.
+ */
+export function canonicalSnapshotHash(snap: SyncSnapshot): string {
+  const sortIds = <T extends { id: string }>(arr: T[]) =>
+    [...arr].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const sortMap = (m: Record<string, number>) =>
+    Object.keys(m)
+      .sort()
+      .map((k) => [k, m[k]]);
+  return JSON.stringify({
+    v: snap.version,
+    resetAt: snap.resetAt || 0,
+    sessions: sortIds(snap.sessions),
+    tasks: sortIds(snap.tasks),
+    categories: sortIds(snap.categories),
+    garden: {
+      creditsApplied: snap.garden.creditsApplied,
+      plants: sortIds(snap.garden.plants),
+      unlocked: [...snap.garden.unlocked].sort(),
+      growthEvents: [...snap.garden.growthEvents].sort((a, b) =>
+        a.dayKey < b.dayKey ? -1 : a.dayKey > b.dayKey ? 1 : 0,
+      ),
+      settings: snap.garden.settings,
+    },
+    goalConfig: snap.goalConfig,
+    goalConfigAt: snap.goalConfigAt || 0,
+    pomodoroConfig: snap.pomodoroConfig,
+    pomodoroConfigAt: snap.pomodoroConfigAt || 0,
+    pomodoroLogs: sortIds(snap.pomodoroLogs),
+    streakRecord: snap.streakRecord,
+    settings: snap.settings ?? null,
+    settingsAt: snap.settingsAt || 0,
+    deleted: {
+      sessions: sortMap(snap.deleted.sessions),
+      tasks: sortMap(snap.deleted.tasks),
+      categories: sortMap(snap.deleted.categories),
+      plants: sortMap(snap.deleted.plants),
+    },
+  });
+}
+
+/** Count meaningful differences between two snapshots (for UI pending/merged badges). */
+export function countSnapshotDiff(a: SyncSnapshot, b: SyncSnapshot): number {
+  let diff = 0;
+  const diffList = <T extends { id: string }>(xs: T[], ys: T[]) => {
+    const xm = new Map(xs.map((r) => [r.id, JSON.stringify(r)]));
+    const ym = new Map(ys.map((r) => [r.id, JSON.stringify(r)]));
+    for (const [id, v] of xm) if (ym.get(id) !== v) diff += 1;
+    for (const id of ym.keys()) if (!xm.has(id)) diff += 1;
+  };
+  diffList(a.sessions, b.sessions);
+  diffList(a.tasks, b.tasks);
+  diffList(a.categories, b.categories);
+  diffList(a.pomodoroLogs, b.pomodoroLogs);
+  diffList(a.garden.plants, b.garden.plants);
+  if (JSON.stringify(a.goalConfig) !== JSON.stringify(b.goalConfig)) diff += 1;
+  if (JSON.stringify(a.pomodoroConfig) !== JSON.stringify(b.pomodoroConfig)) diff += 1;
+  if (JSON.stringify(a.settings ?? null) !== JSON.stringify(b.settings ?? null)) diff += 1;
+  if (JSON.stringify(a.streakRecord) !== JSON.stringify(b.streakRecord)) diff += 1;
+  if (a.garden.creditsApplied !== b.garden.creditsApplied) diff += 1;
+  return diff;
+}
+
+/* ---------------------------------------------------------------------------
+   Paginated legacy table reader (read-only backfill for pre-003 accounts)
+   --------------------------------------------------------------------------- */
+
+type PageQueryResult<T> = { data: T[] | null; error: { message: string; code?: string } | null };
+
+/** Fetch every page of rows from a query until fewer than pageSize rows return. */
+export async function fetchAllPages<T>(
+  fetchPage: (from: number, to: number) => PromiseLike<PageQueryResult<T>>,
+  pageSize = LEGACY_PAGE_SIZE,
+): Promise<{ rows: T[]; missing: boolean; error: { message: string; code?: string } | null }> {
+  const rows: T[] = [];
+  for (let page = 0; page < 1000; page++) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const { data, error } = await fetchPage(from, to);
+    if (error) {
+      const lower = (error.message || "").toLowerCase();
+      if (
+        error.code === "42P01" ||
+        error.code === "42501" ||
+        lower.includes("does not exist") ||
+        lower.includes("could not find the table") ||
+        lower.includes("permission denied")
+      ) {
+        return { rows: [], missing: true, error: null };
+      }
+      return { rows, missing: false, error };
+    }
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < pageSize) break;
+  }
+  return { rows, missing: false, error: null };
+}
+
+/**
+ * Read-only, paginated fetch of any historical rows stored in the legacy
+ * normalized tables (migrations 001/002). Never writes to or deletes those
+ * tables, so existing database history is completely protected.
+ */
+export async function fetchLegacyCloudSnapshot(
+  userId: string,
+  baseGarden: GardenState,
+): Promise<SyncSnapshot | null> {
+  const supabase = getSupabase();
+  if (!supabase || !userId) return null;
+
+  const [sessRes, segRes, lapRes, catRes, taskRes, pomoRes] = await Promise.all([
+    fetchAllPages<Record<string, unknown>>((from, to) =>
+      supabase
+        .from("sessions")
+        .select("*")
+        .eq("user_id", userId)
+        .order("started_at", { ascending: true })
+        .range(from, to),
+    ),
+    fetchAllPages<Record<string, unknown>>((from, to) =>
+      supabase
+        .from("segments")
+        .select("*")
+        .eq("user_id", userId)
+        .order("started_at", { ascending: true })
+        .range(from, to),
+    ),
+    fetchAllPages<Record<string, unknown>>((from, to) =>
+      supabase
+        .from("laps")
+        .select("*")
+        .eq("user_id", userId)
+        .order("lap_number", { ascending: true })
+        .range(from, to),
+    ),
+    fetchAllPages<Record<string, unknown>>((from, to) =>
+      supabase
+        .from("categories")
+        .select("*")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: true })
+        .range(from, to),
+    ),
+    fetchAllPages<Record<string, unknown>>((from, to) =>
+      supabase
+        .from("tasks")
+        .select("*")
+        .eq("user_id", userId)
+        .order("updated_at_ms", { ascending: true })
+        .range(from, to),
+    ),
+    fetchAllPages<Record<string, unknown>>((from, to) =>
+      supabase
+        .from("pomodoro_logs")
+        .select("*")
+        .eq("user_id", userId)
+        .order("started_at", { ascending: true })
+        .range(from, to),
+    ),
+  ]);
+
+  const hasAny =
+    sessRes.rows.length > 0 ||
+    catRes.rows.length > 0 ||
+    taskRes.rows.length > 0 ||
+    pomoRes.rows.length > 0;
+  if (!hasAny) return null;
+
+  const segsBySession = new Map<string, Segment[]>();
+  for (const r of segRes.rows) {
+    const sid = String(r.session_id ?? "");
+    const st = num(r.started_at, NaN);
+    if (!sid || !Number.isFinite(st)) continue;
+    const dur = Math.max(0, num(r.duration));
+    const paused = Math.max(0, num(r.paused_ms));
+    const en = r.ended_at == null ? null : num(r.ended_at, st + dur + paused);
+    const list = segsBySession.get(sid) ?? [];
+    list.push({ startedAt: st, endedAt: en, duration: dur, pausedMs: paused });
+    segsBySession.set(sid, list);
+  }
+
+  const lapsBySession = new Map<string, Lap[]>();
+  for (const r of lapRes.rows) {
+    const sid = String(r.session_id ?? "");
+    const ts = num(r.timestamp, NaN);
+    if (!sid || !Number.isFinite(ts)) continue;
+    const list = lapsBySession.get(sid) ?? [];
+    const rem = r.remaining == null ? undefined : Math.max(0, num(r.remaining));
+    list.push({
+      lapNumber: Math.max(1, Math.floor(num(r.lap_number, list.length + 1))),
+      timestamp: ts,
+      lapDuration: Math.max(0, num(r.lap_duration)),
+      totalElapsed: Math.max(0, num(r.total_elapsed)),
+      ...(rem !== undefined ? { remaining: rem } : {}),
+    });
+    lapsBySession.set(sid, list);
+  }
+
+  const sessions: Session[] = [];
+  for (const r of sessRes.rows) {
+    const id = String(r.id ?? "");
+    const startedAt = num(r.started_at, NaN);
+    if (!id || !Number.isFinite(startedAt)) continue;
+    const duration = Math.max(0, num(r.duration));
+    const endedAt = Math.max(startedAt, num(r.ended_at, startedAt + duration));
+    const createdMs = Date.parse(String(r.created_at ?? "")) || startedAt;
+    const updatedMs = Date.parse(String(r.updated_at ?? "")) || createdMs;
+    const segs = segsBySession.get(id);
+    const laps = lapsBySession.get(id);
+    sessions.push({
+      id,
+      mode: r.mode === "other" ? "other" : "study",
+      category: typeof r.category === "string" && r.category.trim() ? r.category : "Other",
+      topic: typeof r.topic === "string" ? r.topic : "",
+      task: typeof r.task === "string" ? r.task : "",
+      timerType: r.timer_type === "countdown" ? "countdown" : "stopwatch",
+      startedAt,
+      endedAt,
+      duration,
+      pausedMs: Math.max(0, num(r.paused_ms)),
+      ...(segs && segs.length > 0 ? { segments: segs } : {}),
+      ...(laps && laps.length > 0 ? { laps } : {}),
+      ...(typeof r.task_id === "string" && r.task_id ? { taskId: r.task_id } : {}),
+      ...(r.pomodoro === true ? { pomodoro: true, pomodoroPhase: "focus" as const } : {}),
+      createdAt: createdMs,
+      updatedAt: updatedMs,
+    });
+  }
+
+  const categories: Category[] = [];
+  for (const r of catRes.rows) {
+    if (r.is_custom !== true) continue;
+    const cleaned = cleanCategory({
+      id: r.id,
+      mode: r.mode,
+      name: r.name,
+      description: r.description,
+      isCustom: true,
+      createdAt: Date.parse(String(r.created_at ?? "")) || Date.now(),
+    });
+    if (cleaned) categories.push(cleaned);
+  }
+
+  const tasks: Task[] = [];
+  for (const r of taskRes.rows) {
+    const cleaned = sanitizeTask({
+      id: r.id,
+      title: r.title,
+      description: r.description,
+      subject: r.subject,
+      chapter: r.chapter,
+      topic: r.topic,
+      status: r.status === "todo" ? "pending" : r.status,
+      priority: r.priority,
+      scheduledAt: r.scheduled_at,
+      deadlineAt: r.deadline_at,
+      estimatedMs: r.estimated_ms,
+      actualFocusMs: r.actual_focus_ms,
+      reminderAt: r.reminder_at,
+      tags: r.tags,
+      notes: r.notes,
+      subtasks: r.subtasks,
+      activity: r.activity,
+      createdAt: r.created_at_ms,
+      updatedAt: r.updated_at_ms,
+      completedAt: r.completed_at_ms,
+    });
+    if (cleaned) tasks.push(cleaned);
+  }
+
+  const pomodoroLogs: PomodoroLog[] = [];
+  for (const r of pomoRes.rows) {
+    const cleaned = cleanLog({
+      id: r.id,
+      phase: r.phase,
+      cycle: r.cycle,
+      startedAt: r.started_at,
+      endedAt: r.ended_at,
+      durationMs: r.duration_ms,
+      taskId: r.task_id,
+    });
+    if (cleaned) pomodoroLogs.push(cleaned);
+  }
+
+  return {
+    version: 2,
+    resetAt: 0,
+    sessions,
+    tasks,
+    categories,
+    garden: baseGarden,
+    goalConfig: null,
+    goalConfigAt: 0,
+    pomodoroConfig: null,
+    pomodoroConfigAt: 0,
+    pomodoroLogs,
+    streakRecord: null,
+    deleted: emptyTombstones(),
   };
 }
 
@@ -378,48 +760,113 @@ export interface CloudSyncResult {
   snapshot: SyncSnapshot;
   /** True when a remote snapshot existed and was merged in. */
   pulled: boolean;
+  /** True when a write was actually sent to Cloud Storage (skipped when identical). */
+  pushed: boolean;
+  /** True when the resulting merged snapshot differs from the starting local snapshot. */
+  changed: boolean;
+  /** Number of record-level differences merged from the cloud. */
+  diffCount: number;
+  revision?: number;
   error?: string;
+  errorCode?: SyncErrorCode;
 }
 
-function friendlyError(message: string, code?: string): string {
+function classifyError(message: string, code?: string): { message: string; errorCode: SyncErrorCode } {
   const msg = message || "";
   const lower = msg.toLowerCase();
   if (code === "42P01" || lower.includes("does not exist") || lower.includes("could not find the table")) {
-    return "Cloud Storage isn't set up yet — apply the database migrations from the setup guide.";
+    return {
+      errorCode: "setup",
+      message: "Cloud Storage isn't set up yet — apply the database migrations from the setup guide.",
+    };
   }
   if (code === "42501" || lower.includes("row-level security") || lower.includes("permission denied")) {
-    return "Cloud rejected the request (permission denied).";
+    return {
+      errorCode: "permission",
+      message: "Cloud rejected the request (permission denied).",
+    };
   }
   if (lower.includes("failed to fetch") || lower.includes("networkerror") || lower.includes("load failed")) {
-    return "Couldn't reach the cloud — check your connection.";
+    return {
+      errorCode: "offline",
+      message: "Offline — changes are saved locally and will sync when you reconnect.",
+    };
   }
-  if (lower.includes("jwt") || lower.includes("token") || code === "PGRST301" || code === "PGRST303") {
-    return "Your session expired — please sign in again.";
+  if (
+    lower.includes("jwt") ||
+    lower.includes("token") ||
+    lower.includes("expired") ||
+    code === "PGRST301" ||
+    code === "PGRST303"
+  ) {
+    return {
+      errorCode: "auth_expired",
+      message: "Authentication expired — please sign in again to continue syncing.",
+    };
   }
   if (lower.includes("cloud_snapshots_size_check")) {
-    return "Your backup is too large to sync.";
+    return {
+      errorCode: "too_large",
+      message: "Your backup is too large to sync (6 MB limit).",
+    };
   }
-  /* Never surface provider-internal wording to the user. */
-  return (msg || "Sync failed.").replace(/supabase/gi, "cloud");
+  return {
+    errorCode: "unknown",
+    /* Never surface provider-internal wording to the user. */
+    message: (msg || "Sync failed.").replace(/supabase/gi, "cloud"),
+  };
 }
 
 /**
- * Pull the user's cloud snapshot, merge it with `local` (unless `force` is set,
- * in which case `local` is authoritative), push the merged result and return
- * it. Retries on optimistic-concurrency conflicts.
+ * Pull the user's cloud snapshot (and optionally backfill any legacy normalized
+ * table rows across all pages), merge deterministically with `local`, skip the
+ * remote write when nothing actually changed, and push with optimistic
+ * concurrency locking when local changes need uploading.
  */
 export async function syncWithCloud(
   userId: string,
   local: SyncSnapshot,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; includeLegacy?: boolean } = {},
 ): Promise<CloudSyncResult> {
   const supabase = getSupabase();
   if (!supabase) {
-    return { ok: false, snapshot: local, pulled: false, error: "Cloud sync is not configured." };
+    return {
+      ok: false,
+      snapshot: local,
+      pulled: false,
+      pushed: false,
+      changed: false,
+      diffCount: 0,
+      error: "Cloud sync is not configured.",
+      errorCode: "setup",
+    };
   }
   if (!userId) {
-    return { ok: false, snapshot: local, pulled: false, error: "Not signed in." };
+    return {
+      ok: false,
+      snapshot: local,
+      pulled: false,
+      pushed: false,
+      changed: false,
+      diffCount: 0,
+      error: "Not signed in.",
+      errorCode: "auth_expired",
+    };
   }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return {
+      ok: false,
+      snapshot: local,
+      pulled: false,
+      pushed: false,
+      changed: false,
+      diffCount: 0,
+      error: "Offline — changes are saved locally and will sync when you reconnect.",
+      errorCode: "offline",
+    };
+  }
+
+  const localHash = canonicalSnapshotHash(local);
 
   for (let attempt = 0; attempt < 4; attempt++) {
     const { data: row, error: pullError } = await supabase
@@ -429,20 +876,82 @@ export async function syncWithCloud(
       .maybeSingle();
 
     if (pullError) {
-      return { ok: false, snapshot: local, pulled: false, error: friendlyError(pullError.message, pullError.code) };
+      const classified = classifyError(pullError.message, pullError.code);
+      return {
+        ok: false,
+        snapshot: local,
+        pulled: false,
+        pushed: false,
+        changed: false,
+        diffCount: 0,
+        error: classified.message,
+        errorCode: classified.errorCode,
+      };
     }
 
     const remoteRevision = row ? Math.max(1, Number(row.revision) || 1) : 0;
-    const merged = row && !opts.force ? mergeSnapshots(local, sanitizeSnapshot(row.data)) : local;
+    const remoteSnap = row ? sanitizeSnapshot(row.data) : null;
+    const remoteHash = remoteSnap ? canonicalSnapshotHash(remoteSnap) : null;
+
+    /* On first sync for an account (or explicit legacy backfill), read all pages
+       of any historical rows in legacy normalized tables without modifying them. */
+    let legacySnap: SyncSnapshot | null = null;
+    if (!opts.force && (opts.includeLegacy || !row)) {
+      legacySnap = await fetchLegacyCloudSnapshot(userId, local.garden).catch(() => null);
+    }
+
+    let merged = local;
+    if (opts.force) {
+      merged = local;
+    } else {
+      if (remoteSnap) merged = mergeSnapshots(merged, remoteSnap);
+      if (legacySnap) merged = mergeSnapshots(merged, legacySnap);
+    }
+
+    const mergedHash = canonicalSnapshotHash(merged);
+    const changed = mergedHash !== localHash;
+    const diffCount = changed ? countSnapshotDiff(local, merged) : 0;
+
+    /* Skip unnecessary writes when cloud already holds this exact canonical state. */
+    const needsPush = opts.force || !remoteSnap || mergedHash !== remoteHash;
+    if (!needsPush) {
+      return {
+        ok: true,
+        snapshot: merged,
+        pulled: Boolean(row),
+        pushed: false,
+        changed,
+        diffCount,
+        revision: remoteRevision,
+      };
+    }
 
     let serialized: string;
     try {
       serialized = JSON.stringify(merged);
     } catch {
-      return { ok: false, snapshot: local, pulled: false, error: "Couldn't prepare your data for sync." };
+      return {
+        ok: false,
+        snapshot: local,
+        pulled: Boolean(row),
+        pushed: false,
+        changed: false,
+        diffCount: 0,
+        error: "Couldn't prepare your data for sync.",
+        errorCode: "unknown",
+      };
     }
     if (serialized.length > MAX_SNAPSHOT_BYTES) {
-      return { ok: false, snapshot: local, pulled: false, error: "Your backup is too large to sync (6 MB limit)." };
+      return {
+        ok: false,
+        snapshot: local,
+        pulled: Boolean(row),
+        pushed: false,
+        changed: false,
+        diffCount: 0,
+        error: "Your backup is too large to sync (6 MB limit).",
+        errorCode: "too_large",
+      };
     }
 
     const payload = JSON.parse(serialized) as SyncSnapshot;
@@ -457,9 +966,27 @@ export async function syncWithCloud(
       });
       if (insertError) {
         if (insertError.code === "23505") continue; // another device created it first
-        return { ok: false, snapshot: local, pulled: false, error: friendlyError(insertError.message, insertError.code) };
+        const classified = classifyError(insertError.message, insertError.code);
+        return {
+          ok: false,
+          snapshot: local,
+          pulled: false,
+          pushed: false,
+          changed: false,
+          diffCount: 0,
+          error: classified.message,
+          errorCode: classified.errorCode,
+        };
       }
-      return { ok: true, snapshot: merged, pulled: false };
+      return {
+        ok: true,
+        snapshot: merged,
+        pulled: Boolean(legacySnap),
+        pushed: true,
+        changed,
+        diffCount,
+        revision: 1,
+      };
     }
 
     const { data: updated, error: updateError } = await supabase
@@ -474,17 +1001,39 @@ export async function syncWithCloud(
       .select("revision");
 
     if (updateError) {
-      return { ok: false, snapshot: local, pulled: false, error: friendlyError(updateError.message, updateError.code) };
+      const classified = classifyError(updateError.message, updateError.code);
+      return {
+        ok: false,
+        snapshot: local,
+        pulled: true,
+        pushed: false,
+        changed: false,
+        diffCount: 0,
+        error: classified.message,
+        errorCode: classified.errorCode,
+      };
     }
     if (!updated || updated.length === 0) continue; // revision changed — re-pull and retry
-    return { ok: true, snapshot: merged, pulled: true };
+    return {
+      ok: true,
+      snapshot: merged,
+      pulled: true,
+      pushed: true,
+      changed,
+      diffCount,
+      revision: remoteRevision + 1,
+    };
   }
 
   return {
     ok: false,
     snapshot: local,
     pulled: false,
+    pushed: false,
+    changed: false,
+    diffCount: 0,
     error: "Sync conflict — another device was saving at the same time. Try again.",
+    errorCode: "conflict",
   };
 }
 
@@ -493,6 +1042,6 @@ export async function deleteCloudSnapshot(userId: string): Promise<{ ok: boolean
   const supabase = getSupabase();
   if (!supabase) return { ok: false, error: "Cloud sync is not configured." };
   const { error } = await supabase.from("cloud_snapshots").delete().eq("user_id", userId);
-  if (error) return { ok: false, error: friendlyError(error.message, error.code) };
+  if (error) return { ok: false, error: classifyError(error.message, error.code).message };
   return { ok: true };
 }

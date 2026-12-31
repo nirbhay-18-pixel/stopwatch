@@ -174,16 +174,51 @@ export interface EntSyncResult {
   merged: EntertainmentSnapshot;
   revision: number;
   syncedAt: number;
+  pushed: boolean;
+  changed: boolean;
 }
 
-/** Pulls, merges deterministically, and pushes with optimistic revision locking. */
+function canonicalEntHash(s: EntertainmentSnapshot): string {
+  const byId = <T extends { id: string }>(arr: T[]) =>
+    [...arr].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const byKey = (arr: EntertainmentTimerState[]) =>
+    [...arr].sort((a, b) => (a.targetKey < b.targetKey ? -1 : a.targetKey > b.targetKey ? 1 : 0));
+  const sortMap = (m: Record<string, number>) => Object.keys(m).sort().map((k) => [k, m[k]]);
+  return JSON.stringify({
+    resetAt: s.resetAt || 0,
+    items: byId(s.items),
+    seasons: byId(s.seasons),
+    episodes: byId(s.episodes),
+    sessions: byId(s.sessions),
+    timers: byKey(s.timers),
+    customStopwatches: byId(s.customStopwatches),
+    laps: byId(s.laps),
+    categories: byId(s.categories),
+    settings: s.settings,
+    deleted: {
+      items: sortMap(s.deleted.items),
+      seasons: sortMap(s.deleted.seasons),
+      episodes: sortMap(s.deleted.episodes),
+      sessions: sortMap(s.deleted.sessions),
+      customStopwatches: sortMap(s.deleted.customStopwatches),
+      categories: sortMap(s.deleted.categories),
+      laps: sortMap(s.deleted.laps),
+    },
+  });
+}
+
+/** Pulls, merges deterministically, skips writes when identical, and pushes with optimistic revision locking. */
 export async function syncEntertainmentWithCloud(
   userId: string,
   local: EntertainmentSnapshot,
 ): Promise<EntSyncResult> {
   const supabase = getSupabase();
   if (!supabase) throw new Error("Cloud sync is not configured.");
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    throw new Error("Offline — entertainment changes are saved locally.");
+  }
 
+  const localHash = canonicalEntHash(local);
   const table = "entertainment_snapshots";
   for (let attempt = 0; attempt < 3; attempt++) {
     const { data: row, error: readErr } = await supabase
@@ -207,16 +242,24 @@ export async function syncEntertainmentWithCloud(
         revision: 1,
         client_updated_at: new Date(now).toISOString(),
       });
-      if (!insErr) return { merged: local, revision: 1, syncedAt: now };
+      if (!insErr) return { merged: local, revision: 1, syncedAt: now, pushed: true, changed: false };
       if (insErr.code === "23505") continue; // concurrent create — retry merge
       throw new Error(insErr.message || "Failed to create entertainment cloud backup.");
     }
 
     const remoteRev = Number(row.revision) || 1;
     const remote = sanitizeEntSnapshot(row.data);
+    const remoteHash = canonicalEntHash(remote);
     const merged = mergeEntSnapshots(local, remote);
-    const nextRev = remoteRev + 1;
+    const mergedHash = canonicalEntHash(merged);
+    const changed = mergedHash !== localHash;
 
+    /* Avoid redundant writes / revision bumps when cloud already matches merged state. */
+    if (mergedHash === remoteHash) {
+      return { merged, revision: remoteRev, syncedAt: now, pushed: false, changed };
+    }
+
+    const nextRev = remoteRev + 1;
     const { data: updated, error: updErr } = await supabase
       .from(table)
       .update({
@@ -230,7 +273,7 @@ export async function syncEntertainmentWithCloud(
       .maybeSingle();
 
     if (updErr) throw new Error(updErr.message || "Failed to update entertainment cloud backup.");
-    if (updated) return { merged, revision: nextRev, syncedAt: now };
+    if (updated) return { merged, revision: nextRev, syncedAt: now, pushed: true, changed };
     // Revision conflict — loop and re-merge.
   }
 

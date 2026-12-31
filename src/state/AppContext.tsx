@@ -68,10 +68,13 @@ import {
   unlockAudio,
 } from "../lib/sound";
 import {
+  canonicalSnapshotHash,
+  countSnapshotDiff,
   emptyTombstones,
   mergeSnapshots,
   normalizeTombstones,
   syncWithCloud,
+  type SyncErrorCode,
   type SyncSnapshot,
   type SyncTombstones,
 } from "../lib/sync";
@@ -267,10 +270,21 @@ interface AppCtx {
   dismissGuestLocal: () => void;
 }
 
+export type SyncStateKind =
+  | "connected"
+  | "syncing"
+  | "synced"
+  | "offline"
+  | "error"
+  | "auth_expired";
+
 export interface SyncStatusState {
+  state: SyncStateKind;
   syncing: boolean;
   lastSyncAt: number | null;
   error: string | null;
+  errorCode: SyncErrorCode | null;
+  pendingCount: number;
 }
 
 const Ctx = createContext<AppCtx | null>(null);
@@ -386,23 +400,30 @@ export function AppProvider({
   streakRef.current = streakRecord;
   const goalConfigAtRef = useRef(0);
   const pomodoroConfigAtRef = useRef(0);
+  const settingsAtRef = useRef(0);
   const resetAtRef = useRef(0);
   const [tombstones, setTombstones] = useState<SyncTombstones>(() => emptyTombstones());
   const tombstonesRef = useRef<SyncTombstones>(tombstones);
   tombstonesRef.current = tombstones;
   const syncAvailable = Boolean(userId && isSupabaseConfigured());
-  const [syncStatus, setSyncStatus] = useState<SyncStatusState>({
+  const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => ({
+    state: typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "connected",
     syncing: false,
     lastSyncAt: null,
     error: null,
-  });
+    errorCode: null,
+    pendingCount: 0,
+  }));
   const [guestLocal, setGuestLocal] = useState<GuestSummary | null>(null);
   const mountedRef = useRef(true);
   const syncInFlightRef = useRef(false);
   const syncAgainRef = useRef(false);
   const lastSyncedHashRef = useRef<string | null>(null);
+  const lastSyncedSnapRef = useRef<SyncSnapshot | null>(null);
   const initialSyncDoneRef = useRef(false);
-  const performSyncRef = useRef<(opts?: { force?: boolean }) => Promise<boolean>>(async () => false);
+  const performSyncRef = useRef<
+    (opts?: { force?: boolean; manual?: boolean; includeLegacy?: boolean }) => Promise<boolean>
+  >(async () => false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -427,6 +448,8 @@ export function AppProvider({
       pomodoroConfigAt: pomodoroConfigAtRef.current,
       pomodoroLogs: [...pomodoroLogsRef.current],
       streakRecord: streakRef.current,
+      settings: settingsRef.current,
+      settingsAt: settingsAtRef.current,
       deleted: tombstonesRef.current,
     };
   }, []);
@@ -520,6 +543,20 @@ export function AppProvider({
       else await dbDeleteMeta("streakRecord");
     }
 
+    /* User preferences / settings (theme, default mode/timer, completion sound) */
+    if (merged.settings && (merged.settingsAt ?? 0) > settingsAtRef.current) {
+      const mergedSettings: Settings = { ...settingsRef.current, ...merged.settings };
+      settingsRef.current = mergedSettings;
+      settingsAtRef.current = merged.settingsAt ?? 0;
+      setSettings(mergedSettings);
+      try {
+        localStorage.setItem(SETTINGS_KEY, JSON.stringify(mergedSettings));
+      } catch {
+        /* ignore private mode */
+      }
+      await dbSetMeta("settingsAt", settingsAtRef.current);
+    }
+
     /* Tombstones + reset marker */
     tombstonesRef.current = merged.deleted;
     setTombstones(merged.deleted);
@@ -558,11 +595,15 @@ export function AppProvider({
   const updateSettings = useCallback((patch: Partial<Settings>) => {
     setSettings((prev) => {
       const next = { ...prev, ...patch };
+      const at = Date.now();
+      settingsRef.current = next;
+      settingsAtRef.current = at;
       try {
         localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
       } catch {
         /* private mode etc. */
       }
+      dbSetMeta("settingsAt", at).catch(() => {});
       return next;
     });
   }, []);
@@ -599,7 +640,9 @@ export function AppProvider({
           resetRaw,
           goalAtRaw,
           pomoAtRaw,
+          settingsAtRaw,
           lastSyncRaw,
+          lastSyncHashRaw,
         ] = await Promise.all([
           dbAll<Session>("sessions"),
           dbGetMeta<ActiveTimer>("activeTimer"),
@@ -613,7 +656,9 @@ export function AppProvider({
           dbGetMeta<number>("syncResetAt"),
           dbGetMeta<number>("goalConfigAt"),
           dbGetMeta<number>("pomodoroConfigAt"),
+          dbGetMeta<number>("settingsAt"),
           dbGetMeta<number>("syncLastAt"),
+          dbGetMeta<string>("syncLastHash"),
         ]);
         sess.sort((a, b) => b.startedAt - a.startedAt);
         const g = gardenRow ?? defaultGarden();
@@ -626,6 +671,7 @@ export function AppProvider({
         const resetAt = Number(resetRaw) || 0;
         const goalAt = Number(goalAtRaw) || 0;
         const pomoAt = Number(pomoAtRaw) || 0;
+        const settingsAt = Number(settingsAtRaw) || 0;
         if (!alive) return;
 
         /* Update refs first so buildSnapshot() reflects the loaded state. */
@@ -641,6 +687,7 @@ export function AppProvider({
         resetAtRef.current = resetAt;
         goalConfigAtRef.current = goalAt;
         pomodoroConfigAtRef.current = pomoAt;
+        settingsAtRef.current = settingsAt;
 
         setCategories(cats);
         setSessions(sess);
@@ -651,11 +698,20 @@ export function AppProvider({
         setPomodoroConfig(pomo);
         setStreakRecord(streakRaw ?? null);
         setTombstones(tomb);
-        setSyncStatus((s) => ({
-          ...s,
-          lastSyncAt: typeof lastSyncRaw === "number" ? lastSyncRaw : null,
-        }));
-        lastSyncedHashRef.current = JSON.stringify(buildSnapshot());
+        const bootHash = canonicalSnapshotHash(buildSnapshot());
+        const savedSyncHash = typeof lastSyncHashRaw === "string" ? lastSyncHashRaw : null;
+        const savedSyncAt = typeof lastSyncRaw === "number" ? lastSyncRaw : null;
+        const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+        const hasPending = savedSyncHash !== null && savedSyncHash !== bootHash;
+        lastSyncedHashRef.current = savedSyncHash;
+        setSyncStatus({
+          state: isOffline ? "offline" : savedSyncAt && !hasPending ? "synced" : "connected",
+          syncing: false,
+          lastSyncAt: savedSyncAt,
+          error: null,
+          errorCode: null,
+          pendingCount: hasPending ? 1 : 0,
+        });
 
         if (at && (at.status === "running" || at.status === "paused") && at.startedAt > 0) {
           setActiveTimer({
@@ -705,43 +761,110 @@ export function AppProvider({
   }, []);
 
   const performSync = useCallback(
-    async (opts: { force?: boolean } = {}): Promise<boolean> => {
+    async (opts: { force?: boolean; manual?: boolean; includeLegacy?: boolean } = {}): Promise<boolean> => {
       if (!syncAvailable || !userId) return false;
       if (!mountedRef.current) return false;
       if (syncInFlightRef.current) {
         syncAgainRef.current = true;
         return true;
       }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        setSyncStatus((s) => ({
+          ...s,
+          state: "offline",
+          syncing: false,
+          error: "Offline — changes are saved locally and will sync when you reconnect.",
+          errorCode: "offline",
+        }));
+        if (opts.manual) toast("warn", "You're offline — changes are queued and will sync when you reconnect.");
+        return false;
+      }
       syncInFlightRef.current = true;
-      setSyncStatus((s) => ({ ...s, syncing: true, error: null }));
+      setSyncStatus((s) => ({
+        ...s,
+        state: "syncing",
+        syncing: true,
+        error: null,
+        errorCode: null,
+      }));
       try {
         const local0 = buildSnapshot();
-        const res = await syncWithCloud(userId, local0, { force: opts.force });
+        const local0Hash = canonicalSnapshotHash(local0);
+        const res = await syncWithCloud(userId, local0, {
+          force: opts.force,
+          includeLegacy: opts.includeLegacy,
+        });
         if (!mountedRef.current) return false;
         if (!res.ok) {
-          setSyncStatus((s) => ({ ...s, syncing: false, error: res.error ?? "Sync failed." }));
+          const code = res.errorCode ?? "unknown";
+          const nextState: SyncStateKind =
+            code === "offline" ? "offline" : code === "auth_expired" ? "auth_expired" : "error";
+          setSyncStatus((s) => ({
+            ...s,
+            state: nextState,
+            syncing: false,
+            error: res.error ?? "Sync failed.",
+            errorCode: code,
+          }));
+          if (opts.manual) toast(code === "offline" ? "warn" : "error", res.error ?? "Sync failed.");
           return false;
         }
-        /* Merge again with anything that changed locally while in flight. */
+        /* Re-check if the user changed anything locally while the sync was in flight. */
         const localNow = buildSnapshot();
-        const finalSnap = opts.force ? res.snapshot : mergeSnapshots(localNow, res.snapshot);
-        await applySnapshot(finalSnap);
+        const localChangedDuringFlight = canonicalSnapshotHash(localNow) !== local0Hash;
+        const finalSnap = opts.force ? res.snapshot : localChangedDuringFlight ? mergeSnapshots(localNow, res.snapshot) : res.snapshot;
+        const shouldApplyLocal =
+          opts.force || canonicalSnapshotHash(finalSnap) !== canonicalSnapshotHash(localNow);
+        if (shouldApplyLocal) {
+          await applySnapshot(finalSnap);
+        }
         if (!mountedRef.current) return false;
         const lastSyncAt = Date.now();
-        lastSyncedHashRef.current = JSON.stringify(buildSnapshot());
-        await dbSetMeta("syncLastAt", lastSyncAt);
-        setSyncStatus({ syncing: false, lastSyncAt, error: null });
-        if (!opts.force && JSON.stringify(localNow) !== JSON.stringify(finalSnap)) {
+        const syncedSnap = buildSnapshot();
+        const syncedHash = canonicalSnapshotHash(syncedSnap);
+        lastSyncedHashRef.current = syncedHash;
+        lastSyncedSnapRef.current = syncedSnap;
+        const pendingAfter = localChangedDuringFlight ? countSnapshotDiff(syncedSnap, localNow) || 1 : 0;
+        await Promise.all([
+          dbSetMeta("syncLastAt", lastSyncAt),
+          dbSetMeta("syncLastHash", syncedHash),
+        ]);
+        setSyncStatus({
+          state: localChangedDuringFlight ? "connected" : "synced",
+          syncing: false,
+          lastSyncAt,
+          error: null,
+          errorCode: null,
+          pendingCount: pendingAfter,
+        });
+        if (localChangedDuringFlight && !opts.force) {
           syncAgainRef.current = true;
+        }
+        /* Only toast on explicit manual Sync Now — never spam on background syncs. */
+        if (opts.manual) {
+          if (res.diffCount > 0) {
+            toast(
+              "success",
+              `Synced · ${res.diffCount} change${res.diffCount === 1 ? "" : "s"} updated from cloud.`,
+            );
+          } else if (res.pushed) {
+            toast("success", "Synced · local changes uploaded.");
+          } else {
+            toast("info", "Already up to date.");
+          }
         }
         return true;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : "Sync failed.";
         if (mountedRef.current) {
           setSyncStatus((s) => ({
             ...s,
+            state: "error",
             syncing: false,
-            error: err instanceof Error ? err.message : "Sync failed.",
+            error: msg,
+            errorCode: "unknown",
           }));
+          if (opts.manual) toast("error", msg);
         }
         return false;
       } finally {
@@ -750,16 +873,19 @@ export function AppProvider({
           syncAgainRef.current = false;
           window.setTimeout(() => {
             void performSyncRef.current();
-          }, 500);
+          }, 600);
         }
       }
     },
-    [applySnapshot, buildSnapshot, syncAvailable, userId],
+    [applySnapshot, buildSnapshot, syncAvailable, toast, userId],
   );
 
   performSyncRef.current = performSync;
 
-  const syncNow = useCallback(() => performSync(), [performSync]);
+  const syncNow = useCallback(
+    () => performSync({ manual: true, includeLegacy: true }),
+    [performSync],
+  );
 
   const moveGuestDataIntoAccount = useCallback(async (): Promise<boolean> => {
     if (!syncAvailable || !userId) return false;
@@ -776,21 +902,39 @@ export function AppProvider({
 
   const dismissGuestLocal = useCallback(() => setGuestLocal(null), []);
 
-  /* Initial sync after boot (signed-in + configured only). */
+  /* Initial sync after boot (signed-in + configured only). Backfills any
+     pre-migration rows from legacy normalized tables across all pages once. */
   useEffect(() => {
     if (!ready || !syncAvailable || initialSyncDoneRef.current) return;
     initialSyncDoneRef.current = true;
-    void performSyncRef.current();
+    void performSyncRef.current({ includeLegacy: true });
   }, [ready, syncAvailable]);
 
   /* Push local changes (debounced) — skipped when nothing changed since last sync. */
   useEffect(() => {
-    if (!ready || !syncAvailable) return;
-    const hash = JSON.stringify(buildSnapshot());
-    if (lastSyncedHashRef.current === hash) return;
+    if (!ready || !syncAvailable || !initialSyncDoneRef.current) return;
+    const curSnap = buildSnapshot();
+    const hash = canonicalSnapshotHash(curSnap);
+    if (lastSyncedHashRef.current === hash) {
+      setSyncStatus((s) =>
+        s.pendingCount === 0 ? s : { ...s, pendingCount: 0, state: s.syncing ? "syncing" : s.lastSyncAt ? "synced" : "connected" },
+      );
+      return;
+    }
+    const diffCount = lastSyncedSnapRef.current ? countSnapshotDiff(lastSyncedSnapRef.current, curSnap) : 1;
+    setSyncStatus((s) =>
+      s.syncing || s.errorCode === "auth_expired"
+        ? s
+        : {
+            ...s,
+            pendingCount: Math.max(1, diffCount),
+            state: typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : s.state === "synced" ? "connected" : s.state,
+          },
+    );
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     const id = window.setTimeout(() => {
       if (!mountedRef.current) return;
-      if (JSON.stringify(buildSnapshot()) === lastSyncedHashRef.current) return;
+      if (canonicalSnapshotHash(buildSnapshot()) === lastSyncedHashRef.current) return;
       void performSyncRef.current();
     }, 1500);
     return () => window.clearTimeout(id);
@@ -806,21 +950,38 @@ export function AppProvider({
     pomodoroConfig,
     pomodoroLogs,
     streakRecord,
+    settings,
     tombstones,
   ]);
 
-  /* Catch up when the connection returns or the tab becomes visible again. */
+  /* Catch up when connectivity returns or tab becomes visible again (throttled). */
   useEffect(() => {
     if (!ready || !syncAvailable) return;
+    const onOffline = () => {
+      setSyncStatus((s) => ({
+        ...s,
+        state: "offline",
+        syncing: false,
+        error: "Offline — changes are saved locally and will sync when you reconnect.",
+        errorCode: "offline",
+      }));
+    };
     const onOnline = () => {
       void performSyncRef.current();
     };
+    let lastVisSync = 0;
     const onVisible = () => {
-      if (document.visibilityState === "visible") void performSyncRef.current();
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastVisSync < 15_000) return;
+      lastVisSync = now;
+      void performSyncRef.current();
     };
+    window.addEventListener("offline", onOffline);
     window.addEventListener("online", onOnline);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      window.removeEventListener("offline", onOffline);
       window.removeEventListener("online", onOnline);
       document.removeEventListener("visibilitychange", onVisible);
     };
@@ -1948,10 +2109,21 @@ export function AppProvider({
       }
       const seenIds = new Set(baseSessions.map((s) => s.id));
       const seenFp = new Set(baseSessions.map(sessionFingerprint));
-      const newSessions = payload.sessions.filter((s) => {
-        if (seenIds.has(s.id) || seenFp.has(sessionFingerprint(s))) return false;
-        return true;
-      });
+      const importNow = Date.now();
+      const newSessions = payload.sessions
+        .filter((s) => {
+          if (seenIds.has(s.id) || seenFp.has(sessionFingerprint(s))) return false;
+          return true;
+        })
+        .map((s) => {
+          /* When merging after an older resetAt, ensure explicitly imported
+             sessions aren't silently dropped by mergeSnapshots. */
+          const ts = s.updatedAt ?? s.createdAt ?? s.startedAt;
+          if (strategy === "merge" && resetAtRef.current > 0 && ts <= resetAtRef.current) {
+            return { ...s, updatedAt: importNow };
+          }
+          return s;
+        });
       if (newSessions.length > 0) await dbPutAll("sessions", newSessions);
 
       const catKey = new Set(baseCats.map((c) => `${c.mode}:${c.name.toLowerCase()}`));

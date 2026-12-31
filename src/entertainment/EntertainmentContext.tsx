@@ -365,20 +365,43 @@ export function EntertainmentProvider({
     [userId],
   );
 
+  const syncInFlightRef = useRef(false);
+  const syncAgainRef = useRef(false);
+
   const runSync = useCallback(
     async (silent = true) => {
       if (!userId || !isSupabaseConfigured()) return;
+      if (syncInFlightRef.current) {
+        syncAgainRef.current = true;
+        return;
+      }
+      syncInFlightRef.current = true;
       setSyncStatus((s) => ({ ...s, syncing: true, error: null }));
       try {
         const res = await syncEntertainmentWithCloud(userId, buildSnapshot());
-        await applySnapshotToStateAndDb(res.merged);
+        if (res.changed) {
+          await applySnapshotToStateAndDb(res.merged);
+        }
         await entSetMeta("lastSyncAt", res.syncedAt);
         setSyncStatus({ syncing: false, lastSyncAt: res.syncedAt, error: null, revision: res.revision });
-        if (!silent) pushToast("success", "Entertainment data synced");
+        if (!silent) {
+          pushToast(
+            "success",
+            res.changed || res.pushed ? "Entertainment data synced" : "Entertainment data is up to date",
+          );
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : "Entertainment sync failed";
         setSyncStatus((s) => ({ ...s, syncing: false, error: message }));
         if (!silent) pushToast("error", message);
+      } finally {
+        syncInFlightRef.current = false;
+        if (syncAgainRef.current) {
+          syncAgainRef.current = false;
+          window.setTimeout(() => {
+            void runSync(true);
+          }, 800);
+        }
       }
     },
     [userId, buildSnapshot, applySnapshotToStateAndDb, pushToast],

@@ -235,28 +235,59 @@ export function CloudAccountPanel({ onDone }: { onDone?: () => void } = {}) {
     if (!ok) setAdopting(false);
   };
 
-  const lastSyncText =
-    status.lastSyncAt !== null
-      ? `Last synced ${new Date(status.lastSyncAt).toLocaleString()}`
-      : "Not synced yet.";
+  const badgeMeta: Record<typeof status.state, { label: string; cls: string; dot: string }> = {
+    connected: { label: "Connected", cls: "text-pine bg-pine/10", dot: "bg-pine" },
+    syncing: { label: "Syncing", cls: "text-study bg-study/12", dot: "bg-study" },
+    synced: { label: "Synced", cls: "text-pine bg-pine/10", dot: "bg-pine" },
+    offline: { label: "Offline", cls: "text-mut bg-raise", dot: "bg-mut" },
+    error: { label: "Sync failed", cls: "text-danger bg-danger/10", dot: "bg-danger" },
+    auth_expired: { label: "Authentication expired", cls: "text-danger bg-danger/10", dot: "bg-danger" },
+  };
+  const badge = badgeMeta[status.state];
+
+  const syncDetails = (() => {
+    if (status.error) return status.error;
+    const parts: string[] = [];
+    if (status.lastSyncAt !== null) {
+      parts.push(`Last synced ${new Date(status.lastSyncAt).toLocaleString()}`);
+    } else {
+      parts.push("Not synced yet.");
+    }
+    if (status.pendingCount > 0) {
+      parts.push(
+        `${status.pendingCount} pending change${status.pendingCount === 1 ? "" : "s"} queued locally`,
+      );
+    }
+    return parts.join(" · ");
+  })();
 
   return (
     <>
       <div className="divide-y divide-line">
         <AccountRow icon="database" title="MyTimer Account" desc={user.email || "Unknown email"}>
           <span
-            className={`inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.12em] px-2 py-1 rounded ${
-              status.error ? "text-danger bg-danger/10" : "text-pine bg-pine/10"
-            }`}
+            className={`inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.12em] px-2 py-1 rounded ${badge.cls}`}
           >
-            <span className={`h-1.5 w-1.5 rounded-full ${status.error ? "bg-danger" : "bg-pine"}`} />
-            {status.syncing ? "Syncing" : status.error ? "Sync Failed" : "Connected"}
+            <span className={`h-1.5 w-1.5 rounded-full ${badge.dot}`} />
+            {badge.label}
           </span>
         </AccountRow>
-        <AccountRow icon="rotate" title="Cloud Storage" desc={status.error ? status.error : lastSyncText}>
-          <Btn size="sm" variant="soft" icon="rotate" onClick={() => void app.syncNow()} disabled={status.syncing}>
-            {status.syncing ? "Syncing…" : "Sync Now"}
-          </Btn>
+        <AccountRow icon="rotate" title="Cloud Storage" desc={syncDetails}>
+          {status.state === "auth_expired" ? (
+            <Btn size="sm" variant="primary" icon="lock" onClick={() => setConfirmLogout(true)}>
+              Sign in again
+            </Btn>
+          ) : (
+            <Btn
+              size="sm"
+              variant="soft"
+              icon="rotate"
+              onClick={() => void app.syncNow()}
+              disabled={status.syncing || status.state === "offline"}
+            >
+              {status.syncing ? "Syncing…" : status.state === "offline" ? "Offline" : "Sync Now"}
+            </Btn>
+          )}
         </AccountRow>
         {guest && (
           <AccountRow

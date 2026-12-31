@@ -136,13 +136,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return;
       }
       if ((event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "USER_UPDATED") && session?.user) {
-        void loadProfile(session.user.id);
-        setState((s) => ({
-          ...s,
-          user: session.user,
-          loading: false,
-          error: null,
-        }));
+        const nextUser = session.user;
+        void loadProfile(nextUser.id);
+        setState((s) => {
+          /* Avoid replacing state on routine token refreshes when user identity is unchanged. */
+          if (
+            event === "TOKEN_REFRESHED" &&
+            s.user?.id === nextUser.id &&
+            s.user?.email === nextUser.email &&
+            !s.loading &&
+            !s.error
+          ) {
+            return s;
+          }
+          return {
+            ...s,
+            user: nextUser,
+            loading: false,
+            error: null,
+          };
+        });
       } else if (event === "SIGNED_OUT") {
         setState((s) => ({
           ...s,

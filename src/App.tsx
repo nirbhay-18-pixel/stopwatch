@@ -160,13 +160,21 @@ function AccountChip() {
 
   const title = signedIn ? user?.email || "MyTimer Account" : "MyTimer Account";
   const sub = signedIn
-    ? syncStatus.error
-      ? "Sync Failed · tap to review"
-      : syncStatus.syncing
-        ? "Syncing…"
-        : syncStatus.lastSyncAt
-          ? "Connected · Synced"
-          : "Connected"
+    ? syncStatus.state === "auth_expired"
+      ? "Auth expired · sign in again"
+      : syncStatus.state === "error"
+        ? "Sync failed · tap to retry"
+        : syncStatus.state === "offline"
+          ? syncStatus.pendingCount > 0
+            ? `Offline · ${syncStatus.pendingCount} pending`
+            : "Offline"
+          : syncStatus.state === "syncing"
+            ? "Syncing…"
+            : syncStatus.state === "synced"
+              ? "Synced"
+              : syncStatus.pendingCount > 0
+                ? `${syncStatus.pendingCount} pending`
+                : "Connected"
     : isConfigured
       ? "Not Connected · sign in to sync"
       : "Not Connected · set up Cloud Sync";
